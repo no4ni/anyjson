@@ -89,7 +89,7 @@ def remember(args):
     _clean_txt = _re_dt.sub(r"^\d{2}\.\d{2}\.\d{4}\s*-\s*", "", str(text).strip())
     dated = f"{datetime.now().strftime('%d.%m.%Y')} - {_clean_txt}"
     if dated in memlist:
-        return f"⚠️ Такая запись уже есть за сегодня: {dated}"
+        return f"ℹ️ Запись уже есть за сегодня (пропущено): {dated}"
     memlist.append(dated)
     save_memlist(memlist)
     return (

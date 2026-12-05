@@ -52,7 +52,7 @@ def _find_common(args, only_files, only_dirs=False):
     return res
 
 
-@register(["найти_файл", "поиск_в_файлах"])
+@register(["найти_файл", "поиск_в_файлах", "поиск_файлов", "искать_файлы", "искать_файл"])
 def find_file_cmd(args):
     """Поиск ФАЙЛА по имени и/или содержимому.
 
@@ -408,7 +408,7 @@ def _inspect_cache_set(key, value):
         del _INSPECT_CACHE[oldest[0]]
 
 
-@register(["осмотреть", "осмотр", "найти_в_файлах"])
+@register(["осмотреть", "осмотр", "найти_в_файлах", "поиск_текста", "найти_текст"])
 def inspect(args):
     """Осмотр файла или URL: поиск по ключевым словам.
 
@@ -475,8 +475,45 @@ def inspect(args):
                   ".rs", ".rb", ".php", ".ts", ".tsx", ".jsx", ".vue",
                   ".svelte", ".csproj", ".sln", ".config", ".props",
                   ".targets", ".nuspec"}
+    _VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".webm", ".flv", ".wmv", ".m4v", ".ts", ".mpg", ".mpeg"}
+    _AUDIO_EXTS = {".wav", ".mp3", ".ogg", ".opus", ".flac", ".aac", ".m4a", ".wma"}
+    _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico", ".tiff", ".tif"}
+    _BIN_EXTS = {
+        ".exe", ".dll", ".so", ".dylib", ".bin", ".dat", ".iso", ".img",
+        ".zip", ".7z", ".rar", ".tar", ".gz", ".xz", ".bz2",
+        ".npy", ".npz", ".safetensors", ".gguf", ".pt", ".pth", ".onnx", ".ckpt",
+        ".db", ".sqlite", ".sqlite3", ".pkl", ".pickle", ".parquet", ".woff", ".woff2", ".ttf", ".otf",
+    }
     if not file_path.startswith(("http://", "https://")) and os.path.isfile(file_path):
         _ext = os.path.splitext(file_path)[1].lower()
+        _fp_json = file_path.replace(chr(92), "/")
+        if _ext in _VIDEO_EXTS:
+            return (
+                f"❌ Видеофайл ({_ext}) нельзя осмотреть как текст: {file_path}\n"
+                "💡 Используй медиакоманды:\n"
+                "```text\n"
+                f'{{"слушать_партитуру": {{"путь": "{_fp_json}", "страница": 1}}}}\n'
+                f'{{"слушать_видео": {{"путь": "{_fp_json}", "секунда": 5}}}}\n'
+                f'{{"смотреть_видео": {{"путь": "{_fp_json}", "номер": 0}}}}\n'
+                "```"
+            )
+        if _ext in _AUDIO_EXTS:
+            return (
+                f"❌ Аудиофайл ({_ext}) нельзя осмотреть как текст: {file_path}\n"
+                "💡 Используй аудиокоманды:\n"
+                "```text\n"
+                f'{{"слушать_партитуру": {{"путь": "{_fp_json}", "страница": 1}}}}\n'
+                f'{{"слушать_аудио": {{"путь": "{_fp_json}", "секунда": 5}}}}\n'
+                "```"
+            )
+        if _ext in _IMAGE_EXTS:
+            return (
+                f"❌ Изображение ({_ext}) нельзя осмотреть как текст: {file_path}\n"
+                "💡 Чтобы посмотреть картинку:\n"
+                "```text\n"
+                f'{{"прочитать_полностью": {{"путь": "{_fp_json}"}}}}\n'
+                "```"
+            )
         if _ext and _ext not in _TEXT_EXTS:
             try:
                 from _actions.files import _SUPPORTED_EXT as _SX
@@ -485,6 +522,16 @@ def inspect(args):
             if _ext and _ext in _SX:
                 from _actions.files import read_full
                 return read_full({"путь": file_path})
+            if _ext in _BIN_EXTS:
+                return f"❌ Бинарный файл ({_ext}) нельзя осмотреть как текст: {file_path}"
+        if _ext not in _TEXT_EXTS:
+            try:
+                with open(file_path, "rb") as _bf:
+                    _head = _bf.read(4096)
+                if b"\x00" in _head:
+                    return f"❌ Бинарный файл нельзя осмотреть как текст: {file_path}"
+            except Exception:
+                pass
 
     if keywords is None or (isinstance(keywords, (str, list)) and not keywords):
         kw_list = [" "]
@@ -740,7 +787,40 @@ def inspect(args):
         if _nav_lines:
             _nav = chr(10) + chr(10) + chr(10).join(_nav_lines)
 
-    return _header + _body + _nav
+    _def_hint = ""
+    if keywords and not use_regex:
+        import re as _re_def
+        _raw_kw = " ".join(str(x) for x in kw_list)
+        _def_names = _re_def.findall(r"\bdef\s+([A-Za-z_]\w*)", _raw_kw)
+        if _def_names:
+            _win_p = str(file_path).replace(chr(92), "/")
+            _is_dir_p = os.path.isdir(file_path)
+            if _is_dir_p:
+                _cmds = "|||".join(
+                    f'{{"найти_функцию": {{"имя": "{fn}", "корень": "{_win_p}"}}}}'
+                    for fn in _def_names[:5]
+                )
+                _def_hint = (
+                    chr(10) + chr(10)
+                    + "💡 Для поиска функций по имени удобнее «найти_функцию»:" + chr(10)
+                    + "```text" + chr(10) + _cmds + chr(10) + "```"
+                )
+            else:
+                _cmds = "|||".join(
+                    f'{{"читать_функцию": {{"путь": "{_win_p}", "имя": "{fn}"}}}}'
+                    for fn in _def_names[:5]
+                )
+                _sep_note = (
+                    " (в «осмотреть» несколько слов разделяются запятой «,» или «|», а не пробелом)"
+                    if len(_def_names) > 1 else ""
+                )
+                _def_hint = (
+                    chr(10) + chr(10)
+                    + "💡 Для чтения кода функции целиком используй «читать_функцию»" + _sep_note + ":" + chr(10)
+                    + "```text" + chr(10) + _cmds + chr(10) + "```"
+                )
+
+    return _header + _body + _nav + _def_hint
 
 
 @register("формат")
@@ -1445,6 +1525,148 @@ def _find_function_range(src, name):
     return start, end
 
 
+_JS_EXTS = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx")
+_JS_SKIP_NAMES = {
+    "if", "else", "for", "while", "do", "switch", "case", "catch",
+    "finally", "try", "with", "return", "throw", "typeof", "delete",
+    "void", "new", "await", "yield", "super", "this", "constructor",
+}
+
+
+def _scan_js_block_end(src, open_brace_idx):
+    """Найти индекс закрывающей '}' для '{' на позиции open_brace_idx с учётом строк, шаблонов и комментариев."""
+    n = len(src)
+    depth = 0
+    i = open_brace_idx
+    in_line_comment = False
+    in_block_comment = False
+    quote = ""
+    tpl_brace_stack = list()
+
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+            else:
+                i += 1
+            continue
+
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if quote == "`" and ch == "$" and nxt == "{":
+                tpl_brace_stack.append(depth)
+                quote = ""
+                depth += 1
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            i += 1
+            continue
+
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if tpl_brace_stack and depth == tpl_brace_stack[-1]:
+                tpl_brace_stack.pop()
+                quote = "`"
+                i += 1
+                continue
+            if depth <= 0:
+                return i
+        i += 1
+    return None
+
+
+def _iter_js_functions(src):
+    """Найти определения функций в JS/TS. Yield (name, start_0based, end_0based_excl)."""
+    import bisect
+    line_starts = list((0,))
+    for idx, ch in enumerate(src):
+        if ch == "\n":
+            line_starts.append(idx + 1)
+
+    def _offset_to_line(pos):
+        return bisect.bisect_right(line_starts, pos) - 1
+
+    patterns = [
+        # [export] [default] [async] function [*] name(...) {
+        re.compile(
+        r"(?m)^[ \t]*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\([^;{]*?\)\s*\{"
+        ),
+        # [export] const/let/var name = [async] (...) => {  ИЛИ  x => {  ИЛИ  function(...) {
+        re.compile(
+        r"(?m)^[ \t]*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^;{]*?\)\s*=>|[A-Za-z_$][\w$]*\s*=>|function\s*\*?\s*\([^;{]*?\))\s*\{"
+        ),
+        # obj.name = [async] (...) => {  ИЛИ  function(...) {
+        re.compile(
+        r"(?m)^[ \t]*(?:[A-Za-z_$][\w$.]*\.)+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^;{]*?\)\s*=>|[A-Za-z_$][\w$]*\s*=>|function\s*\*?\s*\([^;{]*?\))\s*\{"
+        ),
+        # Методы класса/объекта: [static] [async] [*] name(...) {
+        re.compile(
+        r"(?m)^[ \t]*(?:(?:public|private|protected|static|async|get|set)\s+)*\*?\s*([A-Za-z_$][\w$]*)\s*\([^;{}()]*\)\s*\{"
+        ),
+    ]
+
+    found = {}
+    for pat in patterns:
+        for m in pat.finditer(src):
+            fn_name = m.group(1)
+            if fn_name in _JS_SKIP_NAMES:
+                continue
+            brace_pos = m.end() - 1
+            if brace_pos in found:
+                continue
+            end_brace = _scan_js_block_end(src, brace_pos)
+            if end_brace is None:
+                continue
+            start_line = _offset_to_line(m.start())
+            end_line = _offset_to_line(end_brace) + 1
+            found[brace_pos] = (fn_name, start_line, end_line)
+
+    for brace_pos in sorted(found):
+        yield found[brace_pos]
+
+
+def _find_js_function_range(src, name):
+    """Найти границы JS/TS-функции по имени: (start_0based, end_0based_excl) или None."""
+    target = name.split(".")[-1] if "." in name else name
+    matches = [(fn, s, e) for fn, s, e in _iter_js_functions(src) if fn == target]
+    if not matches:
+        return None
+    if len(matches) > 1:
+        lines_info = ", ".join(f"{fn}:{s + 1}" for fn, s, _ in matches)
+        raise ValueError(f"Найдено несколько '{target}' (строки: {lines_info}).")
+    _, s, e = next(iter(matches))
+    return s, e
+
+
 def _find_class_range(src, name):
     """Границы класса по имени (включая декораторы). (start, end) или None."""
     import ast as _ast
@@ -1524,11 +1746,11 @@ def read_class_cmd(args):
 
 @register(["прочитать_функцию", "читать_функцию", "read_function"])
 def read_function_cmd(args):
-    """Прочитать одну функцию из .py-файла по имени.
+    """Прочитать одну функцию из .py или .js/.ts-файла по имени.
 
     Параметры:
       имя  — имя функции (обязательный)
-      путь — путь к .py-файлу (обязательный)
+      путь — путь к .py / .js-файлу (для _actions/*.py можно не указывать)
 
     Пример:
       {"прочитать_функцию": {"имя": "load_all", "путь": "C:/project/example.py"}}
@@ -1568,8 +1790,10 @@ def read_function_cmd(args):
     except Exception as e:
         return f"❌ Ошибка чтения: {e}"
 
+    _, _ext = os.path.splitext(path)
+    _is_js = _ext.lower() in _JS_EXTS
     try:
-        rng = _find_function_range(src, name)
+        rng = _find_js_function_range(src, name) if _is_js else _find_function_range(src, name)
     except ValueError as e:
         return f"❌ {e}"
     if rng is None:

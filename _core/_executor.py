@@ -340,7 +340,8 @@ def execute_tool(action: str, params: Dict[str, Any]) -> str:
 
 
 def _run_with_spinner(action: str, handler, params):
-    """Показывает оператору в TTY-консоли живой спиннер и таймер (>0.35с), уступая строку tqdm."""
+    """Показывает оператору в TTY-консоли живой спиннер и таймер (>0.35с), уступая строку tqdm и input()."""
+    import builtins as _bi
     import os as _os
     import sys as _sys
     import threading as _th
@@ -358,7 +359,18 @@ def _run_with_spinner(action: str, handler, params):
     done = _th.Event()
     t0 = _tm.monotonic()
     state = {"shown": False, "last_ext": 0.0}
+    orig_stdout = _sys.stdout
     orig_stderr = _sys.stderr
+    orig_input = _bi.input
+
+    def _clear_spinner():
+        if state["shown"]:
+            state["shown"] = False
+            try:
+                orig_stdout.write("\r" + (" " * 60) + "\r")
+                orig_stdout.flush()
+            except Exception:
+                pass
 
     class _StderrHook:
         def __init__(self, stream):
@@ -384,15 +396,22 @@ def _run_with_spinner(action: str, handler, params):
                 el = now - t0
                 msg = f"\r\033[93m{frames[i % len(frames)]} {action}… {el:.1f}с\033[0m   "
                 try:
-                    _sys.stdout.write(msg)
-                    _sys.stdout.flush()
+                    orig_stdout.write(msg)
+                    orig_stdout.flush()
                     state["shown"] = True
                 except Exception:
                     break
                 i += 1
             done.wait(0.15)
 
+    def _input_hook(*a, **kw):
+        done.set()
+        th.join(timeout=0.3)
+        _clear_spinner()
+        return orig_input(*a, **kw)
+
     _sys.stderr = _StderrHook(orig_stderr)
+    _bi.input = _input_hook
     th = _th.Thread(target=_spin, daemon=True)
     th.start()
     try:
@@ -400,13 +419,9 @@ def _run_with_spinner(action: str, handler, params):
     finally:
         done.set()
         th.join(timeout=0.3)
+        _bi.input = orig_input
         _sys.stderr = orig_stderr
-        if state["shown"]:
-            try:
-                _sys.stdout.write("\r" + (" " * 60) + "\r")
-                _sys.stdout.flush()
-            except Exception:
-                pass
+        _clear_spinner()
 
 
 _IMPORT_TO_PIP = {
@@ -500,7 +515,7 @@ def _get_last_memory_snippet() -> str:
             picks = random.sample(pool, min(2, len(pool)))
             for p in picks:
                 lines.append(f"  • [Случайная] {_fmt_item(p, 220)}")
-        lines.append('   • Если это новый чат после внезапного сброса — сразу вызови {"вспомнить": ""} и продолжи работу по последней записи.')
+        lines.append('   • Если это новый чат после внезапного сброса — сразу вызови {"вспомнить": ""} и/или прочти нужный Readme.txt, затем продолжи работу по последней записи.')
         lines.append('   • Если чат не сбрасывался — продолжай задачу и сам обновляй память через {"запомнить": "Глобально: ... | Сейчас: ... | Следующий шаг: ..."}.')
         return "\n".join(lines)
     except Exception:

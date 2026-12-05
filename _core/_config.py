@@ -267,9 +267,17 @@ def _read_additional_lines(timeout=0.05):
     return out
 
 
+import os
+
+
 def _ask_name():
+    if os.environ.get("ANYJSON_CHILD") == "1" or not getattr(sys.stdin, "isatty", lambda: False)():
+        raise RuntimeError(
+            "❌ _ask_name() заблокирован в неинтерактивном/дочернем процессе (stdin не TTY или ANYJSON_CHILD=1), "
+            "чтобы избежать зависания на input(). Передай имя аргументом (py anyjson.py <Имя>) или через ANYJSON_AGENT."
+        )
     import random
-    _intro = "Ты - агент. Тебе отвечает либо только система, либо только пользователь, либо оба вместе."
+    _intro = "Ты - агент. Тебе отвечает либо только система, либо только пользователь (и тогда прошлые команды не выполнялись), либо оба вместе."
     print(_intro)
     hints = []
     try:
@@ -341,6 +349,8 @@ def _resolve_existing_profile(name: str) -> str:
 if len(sys.argv) > 1:
     # склеиваем все аргументы после скрипта — имя может быть из нескольких слов
     AGENT_NAME = _sanitize_name(" ".join(sys.argv[1:]))
+elif os.environ.get("ANYJSON_CHILD") == "1" and os.environ.get("ANYJSON_AGENT", "").strip():
+    AGENT_NAME = _sanitize_name(os.environ["ANYJSON_AGENT"])
 else:
     AGENT_NAME = _ask_name()
 

@@ -9,7 +9,7 @@ from pathlib import Path
 import requests
 from bs4 import BeautifulSoup
 
-from _actions import _tools_core
+from _actions import register, _tools_core
 
 
 # ---------- Прокси ----------
@@ -21,8 +21,14 @@ def _test_proxy(proxy_str, timeout=4.0):
     """True, если прокси реально держит HTTPS (TLS CONNECT), а не HTTP-заглушку."""
     proxies = {"http": proxy_str, "https": proxy_str}
     try:
-        resp = requests.get("https://example.com", proxies=proxies, timeout=timeout, allow_redirects=False)
-        return (200 <= resp.status_code < 400) and ("Example Domain" in resp.text or len(resp.text) > 100)
+        resp = requests.get("https://www.google.com/generate_204", proxies=proxies, timeout=timeout, allow_redirects=False)
+        if resp.status_code == 204:
+            return True
+    except Exception:
+        pass
+    try:
+        resp = requests.get("https://api.ipify.org?format=json", proxies=proxies, timeout=timeout, allow_redirects=False)
+        return resp.status_code == 200 and '"ip"' in resp.text
     except Exception:
         return False
 
@@ -405,3 +411,232 @@ def view_page(url, max_length=2048, proxies=None, verify=True):
         return "Библиотеки requests или BeautifulSoup не установлены."
     except Exception as e:
         return f"Ошибка загрузки страницы: {e}"
+
+
+# ---------- Штатная актуализация пула прокси ----------
+@register(["актуализировать_прокси", "обновить_прокси", "проверить_прокси"])
+def refresh_proxies_cmd(args):
+    """Проверить все локальные и свежие прокси (HTTP, HTTPS, SOCKS4, SOCKS5), удалить мёртвые и сохранить живые в proxy/live_verified.json."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from _config import PROXY_DIR
+
+    pdir = Path(str(PROXY_DIR)) if PROXY_DIR else None
+    if not pdir:
+        return "❌ PROXY_DIR не задан в config.json."
+    pdir.mkdir(parents=True, exist_ok=True)
+
+    cands = []
+    seen = set()
+
+    def _add(proto, ip, port):
+        proto = (proto or "http").strip().lower()
+        if proto == "socks5":
+            proto = "socks5h"
+        elif proto == "socks4":
+            proto = "socks4a"
+        ip = str(ip).strip()
+        try:
+            port_i = int(str(port).strip())
+        except ValueError:
+            return
+        if not ip or not (1 <= port_i <= 65535):
+            return
+        key = (proto, ip, port_i)
+        if key not in seen:
+            seen.add(key)
+            cands.append(key)
+
+    # 1. Локальные JSON и TXT из PROXY_DIR (все протоколы)
+    for jf in sorted(pdir.rglob("*.json"), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True):
+        try:
+            data = json.loads(jf.read_text(encoding="utf-8"))
+            items = data.get("value", data) if isinstance(data, dict) else data
+            if isinstance(items, list):
+                for it in items:
+                    if isinstance(it, dict) and it.get("ip") and it.get("port"):
+                        _add(it.get("protocol") or ("https" if it.get("https") else "http"), it["ip"], it["port"])
+        except Exception:
+            continue
+
+    for tf in pdir.rglob("*.txt"):
+        low = tf.name.lower()
+        def_proto = "socks5h" if "socks5" in low else ("socks4a" if "socks4" in low else "http")
+        try:
+            lines = tf.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except Exception:
+            continue
+        for ln in lines:
+            s = ln.strip()
+            if not s or s.startswith("#") or ":" not in s:
+                continue
+            if "://" in s:
+                pr, addr = s.split("://", 1)
+            else:
+                pr, addr = def_proto, s
+            ip, port_s = addr.split(":", 1)
+            _add(pr, ip, port_s)
+
+    local_cnt = len(cands)
+
+    # 2. Подгрузка свежих списков по всем протоколам
+    if bool(args.get("скачать_новые", True)):
+        import sys as _sys_p
+        _sys_p.stderr.write("\r📥 Загружаю свежие списки прокси...\n")
+        _sys_p.stderr.flush()
+        sources = [
+            ("http", "https://api.proxyscrape.com/v2/?request=getproxies&protocol=http&timeout=8000&country=all"),
+            ("socks5h", "https://api.proxyscrape.com/v2/?request=getproxies&protocol=socks5&timeout=8000&country=all"),
+            ("socks4a", "https://api.proxyscrape.com/v2/?request=getproxies&protocol=socks4&timeout=8000&country=all"),
+            ("http", "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt"),
+            ("socks5h", "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt"),
+            ("socks4a", "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks4.txt"),
+        ]
+        for def_pr, src_u in sources:
+            try:
+                r = requests.get(src_u, timeout=(3.0, 5.0))
+                if r.status_code == 200:
+                    for ln in r.text.splitlines():
+                        s = ln.strip()
+                        if ":" in s and not s.startswith("#"):
+                            addr = s.split("://")[-1]
+                            ip, port_s = addr.split(":", 1)
+                            _add(def_pr, ip, port_s)
+            except Exception:
+                continue
+
+    if not cands:
+        return "❌ Список кандидатов пуст и не удалось загрузить свежие списки прокси."
+
+    try:
+        max_check = int(args.get("лимит") or args.get("макс") or 1200)
+    except (TypeError, ValueError):
+        max_check = 1200
+    fetched_cnt = max(0, len(cands) - local_cnt)
+    if max_check > 0 and len(cands) > max_check:
+        new_part = cands[local_cnt:]
+        old_part = cands[:local_cnt]
+        random.shuffle(new_part)
+        random.shuffle(old_part)
+        cands = (new_part + old_part)[:max_check]
+
+    # 3. Параллельная проверка TLS CONNECT с живым прогрессом и быстрым Ctrl+C
+    import sys as _sys_p, time as _tm_p
+    from concurrent.futures import TimeoutError as _FutTimeout
+    alive = []
+    proto_stats = {}
+    total_n = len(cands)
+    done_n = 0
+    last_print = 0.0
+
+    def _probe(item):
+        proto, ip, port_i = item
+        u = f"{proto}://{ip}:{port_i}"
+        if _test_proxy(u, timeout=3.0):
+            return {"ip": ip, "port": port_i, "protocol": proto, "https": True}
+        return None
+
+    ex = ThreadPoolExecutor(max_workers=100)
+    try:
+        pending = {ex.submit(_probe, it) for it in cands}
+        while pending:
+            try:
+                for fut in as_completed(pending, timeout=0.25):
+                    pending.discard(fut)
+                    done_n += 1
+                    try:
+                        res = fut.result()
+                    except Exception:
+                        res = None
+                    if res:
+                        alive.append(res)
+                        pr = res["protocol"]
+                        proto_stats[pr] = proto_stats.get(pr, 0) + 1
+                    now = _tm_p.monotonic()
+                    if now - last_print >= 2.0 or done_n == total_n:
+                        last_print = now
+                        st = ", ".join(f"{k}:{v}" for k, v in sorted(proto_stats.items())) or "0"
+                        _sys_p.stderr.write(f"\r" + " " * 65 + f"\r🔍 Прокси: {done_n}/{total_n} · живых: {len(alive)} ({st})\n")
+                        _sys_p.stderr.flush()
+            except _FutTimeout:
+                pass
+    finally:
+        _sys_p.stderr.write("\n")
+        _sys_p.stderr.flush()
+        ex.shutdown(wait=False, cancel_futures=True)
+
+    # 4. Точечное переписывание JSON/TXT: удаляем только проверенные и не прошедшие проверку узлы
+    alive_keys = {(x["protocol"], x["ip"], x["port"]) for x in alive}
+    dead_keys = set(cands) - alive_keys
+    dead_ips_ports = {(ip, port) for (_, ip, port) in dead_keys}
+    rewritten_files = 0
+    removed_entries = 0
+
+    for jf in list(pdir.rglob("*.json")):
+        if jf.name == "live_verified.json":
+            continue
+        try:
+            data = json.loads(jf.read_text(encoding="utf-8"))
+            changed = False
+            for _, ip, port in dead_keys:
+                if _remove_proxy_from_data(data, ip, port):
+                    changed = True
+                    removed_entries += 1
+            if changed:
+                jf.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                rewritten_files += 1
+        except Exception:
+            pass
+
+    for tf in list(pdir.rglob("*.txt")):
+        try:
+            orig_lines = tf.read_text(encoding="utf-8", errors="ignore").splitlines()
+            kept = []
+            changed = False
+            for ln in orig_lines:
+                s = ln.strip()
+                if s and not s.startswith("#") and ":" in s:
+                    addr = s.split("://")[-1]
+                    ip_s, port_s = addr.split(":", 1)
+                    if port_s.strip().isdigit() and (ip_s.strip(), int(port_s.strip())) in dead_ips_ports:
+                        changed = True
+                        removed_entries += 1
+                        continue
+                kept.append(ln)
+            if changed:
+                tf.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+                rewritten_files += 1
+        except Exception:
+            pass
+
+    # Объединяем новые живые с ранее сохранёнными в live_verified.json (исключая умершие)
+    out_f = pdir / "live_verified.json"
+    merged_alive = []
+    seen_alive = set()
+    for item in alive:
+        k = (item["protocol"], item["ip"], item["port"])
+        if k not in seen_alive:
+            seen_alive.add(k)
+            merged_alive.append(item)
+    if out_f.exists():
+        try:
+            prev_data = json.loads(out_f.read_text(encoding="utf-8"))
+            for item in prev_data.get("value", []):
+                k = (item.get("protocol"), item.get("ip"), item.get("port"))
+                if k not in dead_keys and k not in seen_alive:
+                    seen_alive.add(k)
+                    merged_alive.append(item)
+        except Exception:
+            pass
+
+    out_f.write_text(json.dumps({"value": merged_alive}, ensure_ascii=False, indent=2), encoding="utf-8")
+    _LIVE_PROXY_CACHE["ts"] = 0.0
+    _LIVE_PROXY_CACHE["list"] = [f"{x['protocol']}://{x['ip']}:{x['port']}" for x in merged_alive[:20]]
+
+    st_str = ", ".join(f"{k}: {v}" for k, v in sorted(proto_stats.items())) or "нет"
+    return (
+        f"✅ Актуализация прокси завершена:\n"
+        f"   • проверено: {len(cands)} (в пуле было: {local_cnt}, подгружено новых: {fetched_cnt})\n"
+        f"   • живых в этом прогоне: {len(alive)} ({st_str}) · всего в базе живых: {len(merged_alive)}\n"
+        f"   • точечно очищено: {removed_entries} мёртвых записей в {rewritten_files} файлах\n"
+        f"   • база живых: {out_f}"
+    )

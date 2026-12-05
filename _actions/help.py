@@ -146,7 +146,19 @@ def show_help(args):
 
     fn = HANDLERS.get(query)
     if fn:
-        doc = (fn.__doc__ or "(без описания)").strip()
+        raw_doc = (fn.__doc__ or "(без описания)").strip()
+        _merged = []
+        for _ln in raw_doc.split("\n"):
+            _s_ln = _ln.strip()
+            _indent = len(_ln) - len(_ln.lstrip(" "))
+            if (_merged and _s_ln and _indent >= 8
+                    and (" — " in _merged[-1] or " - " in _merged[-1])
+                    and " — " not in _s_ln
+                    and not _s_ln.startswith(("•", "-", "*", "{", "Пример"))):
+                _merged[-1] = _merged[-1].rstrip() + " " + _s_ln
+            else:
+                _merged.append(_ln)
+        doc = "\n".join(_merged)
         return f"✅ {query}\n{doc}"
 
     # точного совпадения нет — проверяем синонимы
@@ -160,8 +172,10 @@ def show_help(args):
         if len(lines) > 1:
             return chr(10).join(lines)
 
-    # синонимов нет — ищем по подстроке, но БЕЗ вываливания полного списка
-    matches = sorted([k for k in HANDLERS if query.lower() in k.lower()])
+    # синонимов нет — ищем по подстроке (очистив wildcard * / ?), но БЕЗ вываливания полного списка
+    clean_q = query.replace("*", "").replace("?", "").strip() or query
+    _search_hint = f'🔍 Поиск команд по теме и описанию: {{"поиск_команд": "{clean_q}"}}'
+    matches = sorted([k for k in HANDLERS if clean_q.lower() in k.lower()])
     if not matches:
         import difflib as _dl
 
@@ -178,15 +192,15 @@ def show_help(args):
                     _out.append(_k)
             return _out[:n]
 
-        _close = _close_names(query)
+        _close = _close_names(clean_q)
         _close_line = None
         if _close:
             _close_line = ("🔎 Похожие команды: "
                            + ", ".join('"' + _k + '"' for _k in _close))
 
-        by_param = _find_by_param(query)
+        by_param = _find_by_param(clean_q)
         if by_param:
-            lines = ["❌ Команды '" + query + "' нет. Но параметр '" + query + "' есть в командах:"]
+            lines = ["❌ Команды '" + query + "' нет. Но параметр '" + clean_q + "' есть в командах:"]
             for n, d in by_param[:10]:
                 lines.append('  • "' + n + '" — ' + d)
             if len(by_param) > 10:
@@ -195,20 +209,15 @@ def show_help(args):
                 lines.append("")
                 lines.append(_close_line)
             lines.append("")
-            lines.append("💡 Имя не обязательно точное — можно искать "
-                         "по подстроке или по параметру.")
+            lines.append(_search_hint)
             lines.append('📚 Справка по команде: {"помощь": "имя_команды"}')
             return chr(10).join(lines)
         if _close_line:
             return (f"❌ Команда '{query}' не реализована.\n"
                     f"{_close_line}\n"
-                    f"💡 Имя не обязательно точное — попробуй похожие "
-                    f"слова (короткую подстроку), и anyjson покажет "
-                    f"варианты.")
+                    f"{_search_hint}")
         return (f"❌ Команда '{query}' не реализована.\n"
-                f"💡 Имя не обязательно точное — попробуй похожие "
-                f"слова (короткую подстроку), и anyjson покажет "
-                f"варианты.")
+                f"{_search_hint}")
     if len(matches) == 1:
         m = matches[0]
         doc = (HANDLERS[m].__doc__ or "(без описания)").strip()
@@ -216,6 +225,8 @@ def show_help(args):
     lines = [f"🤔 Точного '{query}' нет. Похожие:"]
     for m in matches:
         lines.append(f"  • {m} — {_short(HANDLERS[m].__doc__)}")
+    lines.append("")
+    lines.append(_search_hint)
     return "\n".join(lines)
 
 

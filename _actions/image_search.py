@@ -45,22 +45,80 @@ def _ext_from_url(url):
     return ".jpg"
 
 
+def _fetch_bing_images(query, n=10):
+    import html as _h, json as _j, re as _re, requests
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+    r = requests.get("https://www.bing.com/images/search", params={"q": query, "form": "HDRSC2"}, headers=headers, timeout=12)
+    r.raise_for_status()
+    out = []
+    seen = set()
+    for raw_m in _re.findall(r'\bm="(\{[^\"]+\})"', r.text):
+        try:
+            meta = _j.loads(_h.unescape(raw_m))
+        except Exception:
+            continue
+        img_u = (meta.get("murl") or "").strip()
+        if not img_u.startswith(("http://", "https://")) or img_u in seen:
+            continue
+        seen.add(img_u)
+        out.append({
+            "title": (meta.get("t") or "").strip(),
+            "image": img_u,
+            "thumbnail": (meta.get("turl") or "").strip(),
+            "url": (meta.get("purl") or "").strip(),
+            "source": "bing",
+            "width": meta.get("w"),
+            "height": meta.get("h"),
+        })
+        if len(out) >= n:
+            break
+    return out
+
+
+def _fetch_commons_images(query, n=10):
+    import requests
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/157.0.0.0 Safari/537.36"}
+    params = {
+        "action": "query", "format": "json", "generator": "search",
+        "gsrsearch": f"filetype:bitmap {query}", "gsrnamespace": 6,
+        "gsrlimit": min(20, n * 2), "prop": "imageinfo", "iiprop": "url|size",
+    }
+    r = requests.get("https://commons.wikimedia.org/w/api.php", params=params, headers=headers, timeout=12)
+    r.raise_for_status()
+    pages = (r.json().get("query") or {}).get("pages") or {}
+    out = []
+    for p in pages.values():
+        ii = (p.get("imageinfo") or [{}])
+        img_u = (ii.get("url") or "").strip()
+        if not img_u:
+            continue
+        out.append({
+            "title": (p.get("title") or "").replace("File:", ""),
+            "image": img_u,
+            "thumbnail": img_u,
+            "url": (ii.get("descriptionurl") or "").strip(),
+            "source": "wikimedia",
+            "width": ii.get("width"),
+            "height": ii.get("height"),
+        })
+        if len(out) >= n:
+            break
+    return out
+
+
 def _download(url, dest, timeout=30):
     try:
-        headers = _web.DEFAULT_HEADERS
-    except Exception:
-        headers = {}
-    try:
-        import requests
-        r = requests.get(url, headers=headers, timeout=timeout,
-                         stream=True)
-        r.raise_for_status()
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with open(dest, "wb") as f:
-            for chunk in r.iter_content(65536):
-                if chunk:
-                    f.write(chunk)
-        return True, None
+        from _actions.download import download_file
+        res = download_file({"url": url, "путь": str(dest), "таймаут": timeout})
+        if isinstance(res, str) and res.startswith("✅") and dest.exists() and dest.stat().st_size > 0:
+            return True, None
+        return False, str(res)
     except Exception as e:
         return False, str(e)
 
@@ -105,12 +163,40 @@ def image_search(args: dict) -> str:
     if _as_bool(args.get("отладка"), False):
         return _web.debug_images(query, 3)
 
+    import sys as _sys_is
+    def _is_log(msg):
+        _sys_is.stderr.write(f"\r{' ' * 65}\r{msg}\n")
+        _sys_is.stderr.flush()
+    engine_errs = []
+    _is_log(f"🔎 [1/3 DDG] Поиск картинок: «{query}»...")
     results, err = _web.fetch_images_ddgs(query, n, size, type_image,
                                           color, layout, lic)
     if err:
-        return "Поиск картинок временно недоступен (занято, попробуйте позже)."
+        engine_errs.append(f"DDG: {err}")
+        _is_log(f"⚠️ [1/3 DDG] Ошибка: {err}")
+    elif results:
+        _is_log(f"✅ [1/3 DDG] Найдено: {len(results)}")
     if not results:
-        return "0 результатов."
+        _is_log("🔎 [2/3 Bing Images] Переключаюсь на Bing...")
+        try:
+            results = _fetch_bing_images(query, n)
+            if results:
+                _is_log(f"✅ [2/3 Bing Images] Найдено: {len(results)}")
+        except Exception as _be:
+            engine_errs.append(f"Bing: {_be}")
+            _is_log(f"⚠️ [2/3 Bing Images] Ошибка: {_be}")
+    if not results:
+        _is_log("🔎 [3/3 Wikimedia Commons] Переключаюсь на Wikimedia...")
+        try:
+            results = _fetch_commons_images(query, n)
+            if results:
+                _is_log(f"✅ [3/3 Wikimedia Commons] Найдено: {len(results)}")
+        except Exception as _ce:
+            engine_errs.append(f"Wikimedia: {_ce}")
+            _is_log(f"⚠️ [3/3 Wikimedia Commons] Ошибка: {_ce}")
+    if not results:
+        detail = ("\n  • " + "\n  • ".join(engine_errs)) if engine_errs else ""
+        return f"0 результатов по запросу «{query}».{detail}"
 
     out = []
     download = _as_bool(args.get("скачать"), False)
@@ -146,10 +232,13 @@ def image_search(args: dict) -> str:
             _img_url = _r.get("image") or ""
             if not _img_url:
                 continue
+            _is_log(f"📥 [{_i}/{len(results)}] Пробую скачать: {_img_url[:70]}...")
             _ok, _dl_err = _download(_img_url, dest, timeout=timeout_sa)
             if not _ok:
+                _is_log(f"⚠️ [{_i}/{len(results)}] Пропуск: {str(_dl_err).splitlines()[:80]}")
                 _attempts.append("  " + str(_i) + ". " + str(_dl_err)[:120])
                 continue
+            _is_log(f"✅ [{_i}/{len(results)}] Скачано успешно!")
             try:
                 from PIL import Image as _PIL
                 with _PIL.open(str(dest)) as _im:

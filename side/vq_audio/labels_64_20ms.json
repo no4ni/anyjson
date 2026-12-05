@@ -1,0 +1,391 @@
+{
+  "0": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.67,
+    "dom_freq_hz": 600.0,
+    "label": "а"
+  },
+  "1": {
+    "type_hint": "шипящая/свистящая",
+    "voicing": 0.25,
+    "dom_freq_hz": 3000.0,
+    "label": "с"
+  },
+  "2": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.97,
+    "dom_freq_hz": 250.0,
+    "label": "р"
+  },
+  "3": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.88,
+    "dom_freq_hz": 500.0,
+    "label": "э"
+  },
+  "4": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.34,
+    "dom_freq_hz": 1550.0,
+    "label": "ч"
+  },
+  "5": {
+    "type_hint": "взрывная/глухая",
+    "voicing": 0.17,
+    "dom_freq_hz": 1750.0,
+    "label": "т"
+  },
+  "6": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.9,
+    "dom_freq_hz": 250.0,
+    "label": "н'"
+  },
+  "7": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.76,
+    "dom_freq_hz": 350.0,
+    "label": "з"
+  },
+  "8": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.68,
+    "dom_freq_hz": 350.0,
+    "label": "д'"
+  },
+  "9": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.38,
+    "dom_freq_hz": 250.0,
+    "label": "л"
+  },
+  "10": {
+    "type_hint": "шипящая/свистящая",
+    "voicing": 0.25,
+    "dom_freq_hz": 3300.0,
+    "label": "л'"
+  },
+  "11": {
+    "type_hint": "шипящая/свистящая",
+    "voicing": 0.25,
+    "dom_freq_hz": 4450.0,
+    "label": "щ"
+  },
+  "12": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.81,
+    "dom_freq_hz": 500.0,
+    "label": "а"
+  },
+  "13": {
+    "type_hint": "шипящая/свистящая",
+    "voicing": 0.24,
+    "dom_freq_hz": 2600.0,
+    "label": "л"
+  },
+  "14": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.68,
+    "dom_freq_hz": 250.0,
+    "label": "б"
+  },
+  "15": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.88,
+    "dom_freq_hz": 600.0,
+    "label": "к"
+  },
+  "16": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.49,
+    "dom_freq_hz": 1350.0,
+    "label": "к"
+  },
+  "17": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.79,
+    "dom_freq_hz": 250.0,
+    "label": "к"
+  },
+  "18": {
+    "type_hint": "взрывная/глухая",
+    "voicing": 0.26,
+    "dom_freq_hz": 400.0,
+    "label": "п"
+  },
+  "19": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.45,
+    "dom_freq_hz": 550.0,
+    "label": "а"
+  },
+  "20": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.38,
+    "dom_freq_hz": 150.0,
+    "label": "с"
+  },
+  "21": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.85,
+    "dom_freq_hz": 400.0,
+    "label": "э"
+  },
+  "22": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.48,
+    "dom_freq_hz": 150.0,
+    "label": "г'",
+    "if_high_f0": "т'",
+    "high_f0_hz": 210.0
+  },
+  "23": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.79,
+    "dom_freq_hz": 1250.0,
+    "label": "п"
+  },
+  "24": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.5,
+    "dom_freq_hz": 500.0,
+    "label": "д"
+  },
+  "25": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.54,
+    "dom_freq_hz": 350.0,
+    "label": "э"
+  },
+  "26": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.93,
+    "dom_freq_hz": 250.0,
+    "label": "р"
+  },
+  "27": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.92,
+    "dom_freq_hz": 350.0,
+    "label": "т"
+  },
+  "28": {
+    "type_hint": "взрывная/глухая",
+    "voicing": 0.19,
+    "dom_freq_hz": 200.0,
+    "label": "к"
+  },
+  "29": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.72,
+    "dom_freq_hz": 100.0,
+    "label": "п"
+  },
+  "30": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.42,
+    "dom_freq_hz": 200.0,
+    "label": "м"
+  },
+  "31": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.95,
+    "dom_freq_hz": 500.0,
+    "label": "а"
+  },
+  "32": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.58,
+    "dom_freq_hz": 200.0,
+    "label": "ж"
+  },
+  "33": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.52,
+    "dom_freq_hz": 1350.0,
+    "label": "т"
+  },
+  "34": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.96,
+    "dom_freq_hz": 250.0,
+    "label": "т"
+  },
+  "35": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.95,
+    "dom_freq_hz": 350.0,
+    "label": "э"
+  },
+  "36": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.35,
+    "dom_freq_hz": 250.0,
+    "label": "г"
+  },
+  "37": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.74,
+    "dom_freq_hz": 150.0,
+    "label": "ц"
+  },
+  "38": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.57,
+    "dom_freq_hz": 500.0,
+    "label": "э"
+  },
+  "39": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.33,
+    "dom_freq_hz": 4650.0,
+    "label": "т"
+  },
+  "40": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.71,
+    "dom_freq_hz": 500.0,
+    "label": "б"
+  },
+  "41": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.53,
+    "dom_freq_hz": 350.0,
+    "label": "и"
+  },
+  "42": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.84,
+    "dom_freq_hz": 500.0,
+    "label": "э"
+  },
+  "43": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.5,
+    "dom_freq_hz": 3350.0,
+    "label": "ш"
+  },
+  "44": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.98,
+    "dom_freq_hz": 250.0,
+    "label": "р",
+    "if_dip": "в'"
+  },
+  "45": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.75,
+    "dom_freq_hz": 100.0,
+    "label": "т"
+  },
+  "46": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.98,
+    "dom_freq_hz": 250.0,
+    "label": "а"
+  },
+  "47": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.64,
+    "dom_freq_hz": 350.0,
+    "label": "т"
+  },
+  "48": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.53,
+    "dom_freq_hz": 150.0,
+    "label": "с"
+  },
+  "49": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.34,
+    "dom_freq_hz": 350.0,
+    "label": "у"
+  },
+  "50": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.3,
+    "dom_freq_hz": 500.0,
+    "label": "г"
+  },
+  "51": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.96,
+    "dom_freq_hz": 250.0,
+    "label": "д'"
+  },
+  "52": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.93,
+    "dom_freq_hz": 600.0,
+    "label": "а"
+  },
+  "53": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.51,
+    "dom_freq_hz": 500.0,
+    "label": "э"
+  },
+  "54": {
+    "type_hint": "шипящая/свистящая",
+    "voicing": 0.28,
+    "dom_freq_hz": 4100.0,
+    "label": "с"
+  },
+  "55": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.6,
+    "dom_freq_hz": 600.0,
+    "label": "о"
+  },
+  "56": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.45,
+    "dom_freq_hz": 1700.0,
+    "label": "т"
+  },
+  "57": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.84,
+    "dom_freq_hz": 250.0,
+    "label": "и",
+    "if_quiet": "т",
+    "quiet_max_gain": 4
+  },
+  "58": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.75,
+    "dom_freq_hz": 150.0,
+    "label": "м"
+  },
+  "59": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.37,
+    "dom_freq_hz": 850.0,
+    "label": "ы"
+  },
+  "60": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.61,
+    "dom_freq_hz": 600.0,
+    "label": "о"
+  },
+  "61": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.53,
+    "dom_freq_hz": 450.0,
+    "label": "т"
+  },
+  "62": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.98,
+    "dom_freq_hz": 350.0,
+    "label": "у"
+  },
+  "63": {
+    "type_hint": "гласная/звонкая",
+    "voicing": 0.9,
+    "dom_freq_hz": 250.0,
+    "label": "и"
+  }
+}

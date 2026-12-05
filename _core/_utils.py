@@ -89,7 +89,8 @@ def split_preserving_quotes(text: str) -> List[str]:
     current = []
     in_double = False
     in_single = False
-    in_heredoc = False
+    triple_quote = None
+    in_heredoc = 0
     escape = False
     i = 0
     n = len(text)
@@ -109,6 +110,25 @@ def split_preserving_quotes(text: str) -> List[str]:
             current.append(ch)
             i += 1
             continue
+        if triple_quote is not None:
+            if escape:
+                current.append(ch)
+                escape = False
+                i += 1
+                continue
+            if ch == '\\':
+                current.append(ch)
+                escape = True
+                i += 1
+                continue
+            if text.startswith(triple_quote, i):
+                current.append(triple_quote)
+                triple_quote = None
+                i += 3
+                continue
+            current.append(ch)
+            i += 1
+            continue
         if escape:
             current.append(ch)
             escape = False
@@ -118,6 +138,11 @@ def split_preserving_quotes(text: str) -> List[str]:
             current.append(ch)
             escape = True
             i += 1
+            continue
+        if not in_double and not in_single and (text.startswith(chr(34)*3, i) or text.startswith(chr(39)*3, i)):
+            triple_quote = text[i:i+3]
+            current.append(triple_quote)
+            i += 3
             continue
         if not in_double and not in_single and text.startswith("<<<", i):
             current.append("<<<")
@@ -224,18 +249,68 @@ def strip_trailing_comments(text: str) -> str:
     return ''.join(out)
 
 
-def safe_json_parse(s: str):
+_PATH_KEYS = frozenset({
+    "путь", "файл", "скрипт", "корень", "папка", "куда", "откуда",
+    "источник", "назначение", "в_файл", "сохранить", "где", "директория",
+    "path", "file", "script", "root", "dir", "src", "dst",
+})
+
+_CTRL_TO_ESC = {
+    "\x08": r"\b",
+    "\t": r"\t",
+    "\n": r"\n",
+    "\r": r"\r",
+    "\x0c": r"\f",
+}
+
+
+def _restore_win_path_escapes(obj, parent_key=None):
+    """Восстановить съеденные JSON-парсером \\b/\\t/\\n/\\r/\\f в Windows-путях."""
+    if isinstance(obj, dict):
+        return {k: _restore_win_path_escapes(v, k) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_restore_win_path_escapes(v, parent_key) for v in obj]
+    if isinstance(obj, str):
+        if "\x08" in obj:
+            obj = obj.replace("\x08", r"\b")
+        is_path_key = isinstance(parent_key, str) and parent_key.strip().lower() in _PATH_KEYS
+        looks_like_win_path = (
+            ("\\" in obj or bool(re.match(r"^[A-Za-z]:[/\\]", obj)))
+            and not obj.endswith("\n")
+        )
+        if is_path_key or looks_like_win_path:
+            for _ctrl, _esc in _CTRL_TO_ESC.items():
+                if _ctrl in obj:
+                    obj = obj.replace(_ctrl, _esc)
+        return obj
+    return obj
+
+
+def _safe_json_parse_raw(s: str):
     try:
         return json.loads(s)
     except json.JSONDecodeError:
         if s.startswith('﻿'):
             s = s[1:]
+        _path_key_pat = re.compile(
+            r'("(?:%s)"\s*:\s*)"((?:[^"\\]|\\.)*)"' % "|".join(re.escape(k) for k in _PATH_KEYS),
+            re.IGNORECASE,
+        )
+        def _fix_path_val(m):
+            prefix, val = m.group(1), m.group(2)
+            val = re.sub(r'(?<!\\)\\u', r'\\\\u', val)
+            return f'{prefix}"{val}"'
+        fixed = _path_key_pat.sub(_fix_path_val, s)
         def fix_lone_backslashes(match):
             inner = match.group(1)
-            inner = re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', inner)
+            inner = re.sub(r'\\(?!["\\/bfnrt]|u[0-9a-fA-F]{4})', r'\\\\', inner)
             return f'"{inner}"'
-        fixed = re.sub(r'"(.*?)"', fix_lone_backslashes, s)
+        fixed = re.sub(r'"((?:[^"\\]|\\.)*)"', fix_lone_backslashes, fixed)
         return json.loads(fixed)
+
+
+def safe_json_parse(s: str):
+    return _restore_win_path_escapes(_safe_json_parse_raw(s))
 
 
 def truncate_output(text: str) -> str:

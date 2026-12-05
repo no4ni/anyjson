@@ -51,6 +51,14 @@ _INDEX_SHORTCUTS = {
 }
 
 
+def _installed_torch_version():
+    try:
+        import importlib.metadata as _im
+        return _im.version("torch")
+    except Exception:
+        return ""
+
+
 def _extract_cu_tag(pkg_spec):
     m = re.search(r"\+(cu\d+|cpu|rocm[\d.]*)", pkg_spec or "", re.I)
     return m.group(1).lower() if m else ""
@@ -65,7 +73,7 @@ def _validate_index_url(raw, pkg_spec=""):
     s = (raw or "").strip()
     if not s:
         return None, None
-    cu_tag = _extract_cu_tag(pkg_spec)
+    cu_tag = _extract_cu_tag(pkg_spec) or _extract_cu_tag(_installed_torch_version())
     if s.lower() in _INDEX_SHORTCUTS:
         s = _INDEX_SHORTCUTS[s.lower()]
         if cu_tag and "download.pytorch.org" in s:
@@ -191,7 +199,19 @@ def pip_install(args):
         except Exception:
             pass
 
-    _upgrade = bool(args.get("_upgrade", False))
+    _upgrade = bool(args.get("_upgrade", False) or args.get("обновить", False))
+    _pkg_base = re.split(r"[\[=]", name, maxsplit=1)[0].strip().lower()
+    _has_exact_ver = "==" in name
+
+    # Не переписываем/не обновляем уже установленный пакет без явной версии ==X.Y.Z или обновить=true
+    if not _upgrade and not _has_exact_ver:
+        try:
+            import importlib.metadata as _im
+            _cur_v = _im.version(_pkg_base)
+            if _cur_v:
+                return f"✅ Уже установлен: {_pkg_base}=={_cur_v} (не перезаписан; для принудительного обновления передай \"обновить\": true или точную версию \"{_pkg_base}==...\")."
+        except Exception:
+            pass
 
     # --progress-bar raw: rich-движок pip в non-TTY (пайп) молчит,
     # а raw печатает прогресс простыми строками — оператор видит.
@@ -210,22 +230,49 @@ def pip_install(args):
 
     cmd = _build_cmd(_tor_proxy)
 
-    # Защита от случайного сноса CUDA-сборки torch при установке сторонних пакетов
+    # Защита зависимостей:
+    # 1) При обновлении (_upgrade=True) без флага обновить_зависимости=True фиксируем версии
+    #    ВСЕХ остальных установленных пакетов через --constraint, чтобы pip не сломал окружение
+    #    (не откатил/не снёс numpy, torch, transformers и т.п.).
+    # 2) При обычной установке фиксируем хотя бы установленный torch==<ver>.
+    _keep_deps = bool(args.get("сохранить_зависимости", _upgrade)) and not bool(args.get("обновить_зависимости", False))
     _constraint_path = None
-    _pkg_base = re.split(r"[\[=]", name, maxsplit=1)[0].strip().lower()
-    if not no_deps and _pkg_base not in ("torch", "torchvision", "torchaudio"):
-        try:
-            import importlib.metadata as _im
-            _tv = _im.version("torch")
-            if "+cu" in _tv:
+    if not no_deps:
+        _pins = []
+        if _keep_deps:
+            try:
+                import importlib.metadata as _im_c
+                _skip_c = {_pkg_base, "pip", "setuptools", "wheel"}
+                _seen_c = set()
+                for _d in _im_c.distributions():
+                    _dn = (_d.metadata["Name"] if _d.metadata and "Name" in _d.metadata else "") or getattr(_d, "name", "") or ""
+                    _dn = str(_dn).strip()
+                    _dl = _dn.lower()
+                    if not _dn or _dl in _skip_c or _dl in _seen_c:
+                        continue
+                    _seen_c.add(_dl)
+                    try:
+                        _dv = str(_im_c.version(_dn) or "").strip()
+                    except Exception:
+                        _dv = str(_d.version or "").strip()
+                    if _dv:
+                        _pins.append(f"{_dn}=={_dv}")
+            except Exception:
+                pass
+        elif _pkg_base != "torch":
+            _tv = _installed_torch_version()
+            if _tv:
+                _pins.append(f"torch=={_tv}")
+        if _pins:
+            try:
                 import tempfile as _tf
                 _cf = _tf.NamedTemporaryFile(mode="w", suffix=".txt", delete=False, encoding="utf-8")
-                _cf.write(f"torch=={_tv}\n")
+                _cf.write("\n".join(_pins) + "\n")
                 _cf.close()
                 _constraint_path = _cf.name
                 cmd += ["--constraint", _constraint_path]
-        except Exception:
-            pass
+            except Exception:
+                pass
 
     _t0 = time.perf_counter()
     # PIP_PROGRESS_BAR=on: pip по умолчанию отключает прогресс-бар,
@@ -403,6 +450,53 @@ def pip_install(args):
             f"```text\n{_tail}\n```")
 
 
+@register(["обновить_пакет", "upgrade_package", "pip_upgrade_package"])
+def package_upgrade(args):
+    """Безопасно обновить Python-пакет без поломки установленных зависимостей.
+
+    Фиксирует версии всех остальных пакетов через --constraint (не трогает torch,
+    numpy и др.); если обновление требует сломать зависимости — откажется и покажет
+    конфликт.
+
+    Параметры:
+      имя                  — имя пакета (обязательно), например "gguf"
+      индекс               — "pypi" | "pytorch" | https-URL (опционально)
+      обновить_зависимости — true: разрешить pip обновлять сопутствующие пакеты
+                             (по умолч. false — зависимости зафиксированы)
+      без_зависимостей     — true: передать --no-deps
+      тор                  — true: качать через Tor
+      таймаут              — секунд (по умолч. 300, макс 1800)
+    """
+    name = (args.get("имя") or args.get("пакет") or args.get("name") or "").strip()
+    if not name:
+        return "Ошибка: не указано 'имя' пакета."
+    _pkg_base = re.split(r"[\[=]", name, maxsplit=1)[0].strip()
+    if _pkg_base.lower() == "pip":
+        return pip_upgrade(args)
+    _old_ver = ""
+    try:
+        import importlib.metadata as _im
+        _old_ver = _im.version(_pkg_base)
+    except Exception:
+        pass
+    params = dict(args)
+    params["имя"] = name
+    params["_upgrade"] = True
+    if "обновить_зависимости" not in params:
+        params["сохранить_зависимости"] = True
+    res = pip_install(params)
+    try:
+        import importlib.metadata as _im2
+        _new_ver = _im2.version(_pkg_base)
+        if _old_ver and _new_ver and _old_ver == _new_ver and res.startswith("✅"):
+            return f"✅ Пакет {_pkg_base} уже актуальной версии ({_new_ver}) с учётом установленных зависимостей."
+        if _old_ver and _new_ver and _old_ver != _new_ver and res.startswith("✅"):
+            res = res.replace(f"✅ Установлено: {name}", f"✅ Обновлено: {_pkg_base} {_old_ver} → {_new_ver}", 1)
+    except Exception:
+        pass
+    return res
+
+
 @register(["пип_обновить", "обновить_пип", "pip_upgrade"])
 def pip_upgrade(args):
     """Обновить сам pip до актуальной версии (python -m pip install --upgrade pip).
@@ -419,3 +513,127 @@ def pip_upgrade(args):
     if "таймаут" in args:
         params["таймаут"] = args["таймаут"]
     return pip_install(params)
+
+
+@register([
+    "поиск_установленных_пакетов",
+    "установленные_пакеты",
+    "список_пакетов",
+    "найти_пакет",
+    "pip_list",
+    "pip_show",
+])
+def search_installed_packages(args):
+    """Поиск и список установленных Python-пакетов (через importlib.metadata, без subprocess).
+
+    Параметры:
+      запрос     — фильтр по имени пакета (подстрока без учёта регистра; можно несколько через «|» для выдачи всех подходящих; пусто = все);
+                   алиасы: имя, поиск, пакет, query
+      регулярка  — true: трактовать запрос как регулярное выражение (по умолч. false)
+      количество — максимум пакетов в ответе (по умолч. 100, 0 = все); алиас: лимит
+      подробно   — true: показать также описание (Summary) и путь установки
+
+    Примеры:
+      {"поиск_установленных_пакетов": {"запрос": "torch"}}
+      {"поиск_установленных_пакетов": {"запрос": "numpy|scipy|librosa"}}
+      {"поиск_установленных_пакетов": {}}
+    """
+    import importlib.metadata as _im
+
+    q = (
+        args.get("запрос")
+        or args.get("имя")
+        or args.get("поиск")
+        or args.get("пакет")
+        or args.get("query")
+        or ""
+    )
+    q = str(q).strip()
+    use_regex = bool(args.get("регулярка", False))
+    verbose = bool(args.get("подробно", False))
+    try:
+        limit = int(args.get("количество", args.get("лимит", 100)))
+    except (TypeError, ValueError):
+        limit = 100
+
+    rx = None
+    terms = []
+    if q:
+        if use_regex:
+            try:
+                rx = re.compile(q, re.IGNORECASE)
+            except re.error as e:
+                return f"❌ Ошибка в регулярном выражении: {e}"
+        else:
+            terms = [t.strip() for t in q.split("|") if t.strip()]
+
+    terms_low = [t.lower() for t in terms]
+    matched_terms = set()
+    seen = {}
+    for dist in _im.distributions():
+        try:
+            meta = dist.metadata
+            pkg_name = (meta["Name"] if meta and "Name" in meta else "") or getattr(dist, "name", "") or ""
+            pkg_name = str(pkg_name).strip()
+            if not pkg_name:
+                continue
+            ver = str(dist.version or "").strip()
+            key = pkg_name.lower()
+            if key in seen:
+                continue
+            if q:
+                if rx is not None:
+                    if not rx.search(pkg_name):
+                        continue
+                else:
+                    hits = [tl for tl in terms_low if tl in key]
+                    if not hits:
+                        continue
+                    matched_terms.update(hits)
+            summary = (meta["Summary"] if (verbose and meta and "Summary" in meta) else "") or ""
+            loc = str(dist.locate_file("")) if verbose else ""
+            seen[key] = (pkg_name, ver, summary.strip(), loc)
+        except Exception:
+            continue
+
+    items = sorted(seen.values(), key=lambda x: x[0].lower())
+    total = len(items)
+    if total == 0:
+        if q:
+            first_pkg = terms[0] if terms else q
+            return (
+                f"📦 Пакеты по запросу {q!r} не найдены.\n"
+                f"💡 Установить пакет: {{\"установить_пакет\": {{\"имя\": \"{first_pkg}\"}}}}"
+            )
+        return "📦 Установленные пакеты не найдены."
+
+    shown = items if limit <= 0 else items[:limit]
+    lines = []
+    for pkg_name, ver, summary, loc in shown:
+        line = f"  • {pkg_name}=={ver}" if ver else f"  • {pkg_name}"
+        if verbose:
+            extra = []
+            if summary:
+                extra.append(summary)
+            if loc:
+                extra.append(loc)
+            if extra:
+                line += f"  — {' | '.join(extra)}"
+        lines.append(line)
+
+    hdr = (
+        f"📦 Найдено пакетов по {q!r}: {total}"
+        if q else f"📦 Всего установлено пакетов: {total}"
+    )
+    if len(shown) < total:
+        hdr += f" (показаны первые {len(shown)}; для всех передай \"количество\": 0)"
+
+    out = hdr + "\n" + "\n".join(lines)
+    if terms and len(terms) > 1:
+        missing = [t for t in terms if t.lower() not in matched_terms]
+        if missing:
+            out += (
+                f"\n⚠️ Не найдены ({len(missing)}): {', '.join(missing)}\n"
+                f"💡 Установить первый недостающий: {{\"установить_пакет\": {{\"имя\": \"{missing[0]}\"}}}}"
+            )
+    return out

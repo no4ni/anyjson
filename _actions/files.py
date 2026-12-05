@@ -197,7 +197,7 @@ def read_(args):
       • файл ≥ 1 КБ — вернёт размер и подсказку использовать
         "прочитать_полностью" или "читать_по_кб";
       • папка — вернёт листинг (как "список_файлов");
-      • если указаны начало/конец — вернёт только эти строки.
+      • если указаны начало / конец / строк — вернёт только эти строки.
 
     Параметры:
       путь      — путь к файлу или папке (обязательный)
@@ -205,12 +205,16 @@ def read_(args):
       скрытые   — если true, показывать скрытые файлы (для папок)
       начало    — с какой строки читать; отрицательное — с конца файла (алиас: с_строки)
       конец     — по какую строку читать включительно; отрицательное — с конца (алиас: по_строку)
+      строк     — сколько строк прочитать от начала (алиасы: количество_строк, число_строк, лимит)
+      скролл    — номер блока по КБ (делегирует в читать_по_кб), алиас: страница
+      поиск     — строка поиска по содержимому (делегирует в осмотреть)
 
     Примеры:
       {"читать": {"путь": "C:/log.txt"}}
       {"читать": {"путь": "E:/Jericho", "скрытые": true}}
       {"читать": {"путь": "E:/data.csv", "кодировка": "cp1251"}}
       {"читать": {"путь": "E:/Readme.txt", "начало": 135, "конец": 150}}
+      {"читать": {"путь": "E:/Readme.txt", "начало": 135, "строк": 20}}
     """
     from _actions.tools_files import read_file
     path = args.get("путь") or args.get("файл") or ""
@@ -220,6 +224,14 @@ def read_(args):
     if _is_secret_file(path):
         return ("⛔ Чтение файла секретов заблокировано. "
                 "Для проверки и управления API-ключами используйте команду {\"настроить\": {}}.")
+
+    _search = args.get("поиск") if "поиск" in args else args.get("ключевые_слова")
+    if _search is not None:
+        from _actions.files_extra import inspect
+        _inspect_args = dict(args)
+        _inspect_args["путь"] = path
+        _inspect_args["ключевые_слова"] = _search
+        return inspect(_inspect_args)
 
     if os.path.isdir(path):
         return list_files({"путь": path, "скрытые": args.get("скрытые", False)})
@@ -237,14 +249,28 @@ def read_(args):
             f'  {{"найти_файл": {{"корень": "{_drive}", "имя": "{_name}"}}}}'
         )
 
-    # --- НОВОЕ: чтение по строкам ---
-    start_line = args.get("начало") or args.get("с_строки")
-    end_line = args.get("конец") or args.get("по_строку")
+    # Делегирование в читать_по_кб при передаче скролл / страница
+    if args.get("скролл") is not None or args.get("страница") is not None:
+        return read_kb(args)
 
-    if start_line is not None or end_line is not None:
+    # --- НОВОЕ: чтение по строкам ---
+    start_line = args.get("начало") if args.get("начало") is not None else args.get("с_строки")
+    end_line = args.get("конец") if args.get("конец") is not None else args.get("по_строку")
+    lines_count = args.get("строк")
+    if lines_count is None:
+        lines_count = args.get("количество_строк")
+    if lines_count is None:
+        lines_count = args.get("число_строк")
+    if lines_count is None:
+        lines_count = args.get("лимит")
+
+    if start_line is not None or end_line is not None or lines_count is not None:
         try:
             raw_start = int(start_line) if start_line is not None else 1
             raw_end = int(end_line) if end_line is not None else None
+            raw_count = int(lines_count) if lines_count is not None else None
+            if raw_count is not None and raw_count <= 0:
+                return "❌ Параметр 'строк' должен быть больше 0."
 
             from collections import deque
             encoding = args.get("кодировка") or "utf-8"
@@ -256,19 +282,24 @@ def read_(args):
                 if total_lines == 0:
                     return f"⚠️ Файл {path} пуст."
                 start = max(1, total_lines + raw_start + 1) if raw_start < 0 else max(1, raw_start)
-                if raw_end is None:
-                    end = total_lines
-                elif raw_end < 0:
-                    end = total_lines + raw_end + 1
+                if raw_end is not None:
+                    end = (total_lines + raw_end + 1) if raw_end < 0 else raw_end
+                elif raw_count is not None:
+                    end = start + raw_count - 1
                 else:
-                    end = raw_end
+                    end = total_lines
                 if end < start:
                     return "❌ Параметр 'конец' не может быть меньше 'начало'."
                 lines_out = all_lines[start - 1:end]
                 tail_buf = deque([(i, all_lines[i - 1]) for i in range(max(1, total_lines - 49), total_lines + 1)], maxlen=50)
             else:
                 start = max(1, raw_start)
-                end = raw_end
+                if raw_end is not None:
+                    end = raw_end
+                elif raw_count is not None:
+                    end = start + raw_count - 1
+                else:
+                    end = None
                 if end is not None and end < start:
                     return "❌ Параметр 'конец' не может быть меньше 'начало'."
                 want = (end - start + 1) if (end is not None and end >= start) else 50
@@ -283,23 +314,31 @@ def read_(args):
                             if end is None or i <= end:
                                 lines_out.append(line)
 
+            _pad = len(str(total_lines))
             if not lines_out:
                 if total_lines == 0:
                     return f"⚠️ Файл {path} пуст."
                 t_start = tail_buf[0][0]
                 t_end = tail_buf[-1][0]
-                tail_text = "".join(ln for _, ln in tail_buf)
+                tail_text = "".join(f"{idx:>{_pad}} | {ln}" for idx, ln in tail_buf)
                 return (
                     f"⚠️ Диапазон [{start}-{end if end else 'до конца'}] вне границ (всего {total_lines} строк). "
                     f"Показаны последние строки [{t_start}-{t_end}]:\n" + tail_text
                 )
             
             _actual_end = min(end, total_lines) if end else total_lines
+            _numbered = "".join(
+                f"{idx:>{_pad}} | {ln}" for idx, ln in enumerate(lines_out, start)
+            )
             _win_p = str(path).replace("/", "\\")
-            _full_hint = ""
             if start > 1 or _actual_end < total_lines:
-                _full_hint = f'\n\n💡 Весь файл ({total_lines} строк): {{"прочитать_полностью": {{"путь": "{_win_p}"}}}}'
-            return f"📄 {path} [строки {start}-{_actual_end} из {total_lines}]:\n" + "".join(lines_out) + _full_hint
+                try:
+                    _kb_sz = max(1, round(os.path.getsize(path) / 1024))
+                except Exception:
+                    _kb_sz = 1
+                _full_hint = f'💡 Весь файл ({total_lines} строк, {_kb_sz} КБ): {{"прочитать_полностью": {{"путь": "{_win_p}"}}}}'
+                return f"📄 {path} | {_full_hint}\n" + _numbered
+            return f"📄 {path} ({total_lines} строк):\n" + _numbered
         except ValueError:
             return "❌ Параметры 'начало' и 'конец' должны быть целыми числами."
     # --- КОНЕЦ НОВОГО ---
@@ -376,21 +415,110 @@ for _cat, _exts in _SUPPORTED_CATEGORIES:
     for _e in _exts:
         _SUPPORTED_EXT.add("." + _e.lower())
 
+_IMAGE_EXT_SET = {
+    ".png", ".gif", ".jpg", ".jpeg", ".svg", ".bmp",
+    ".webp", ".tiff", ".tif", ".ico", ".heic",
+}
+_READ_FULL_TEXT_LIMIT = 110 * 1024  # 110 КБ суммарно на не-графические файлы
+
+
+def _filter_read_full_by_limit(paths):
+    """Отбирает файлы под лимит 110 КБ на сумму не-графических файлов.
+    Картинки (_IMAGE_EXT_SET) не учитываются и проходят всегда.
+    При превышении 110 КБ отбрасывает начиная с самых больших, пока сумма <= 110 КБ.
+    Возвращает (kept_paths, dropped_list_of_tuples(path, size_bytes))."""
+    items = []
+    text_items = []
+    for idx, p in enumerate(paths):
+        clean = re.sub(r"\.bak(?:[._][^/\\]*)?$", "", str(p), flags=re.IGNORECASE)
+        ext = os.path.splitext(clean)[1].lower()
+        is_img = ext in _IMAGE_EXT_SET
+        try:
+            sz = 0 if is_img else os.path.getsize(p)
+        except Exception:
+            sz = 0
+        items.append((idx, p, is_img, sz))
+        if not is_img:
+            text_items.append((idx, p, sz))
+
+    total_text = sum(sz for _, _, sz in text_items)
+    if total_text <= _READ_FULL_TEXT_LIMIT:
+        return list(paths), []
+
+    dropped_idx = set()
+    dropped = []
+    # Убираем начиная с самых больших, пока сумма не станет <= 110 КБ
+    for idx, p, sz in sorted(text_items, key=lambda x: x[2], reverse=True):
+        if total_text <= _READ_FULL_TEXT_LIMIT:
+            break
+        total_text -= sz
+        dropped_idx.add(idx)
+        dropped.append((p, sz))
+
+    kept = [p for idx, p, _, _ in items if idx not in dropped_idx]
+    return kept, dropped
+
 
 def _copy_file_to_clipboard(paths):
-    """Кладёт в буфер ссылку на файл(ы) — как Ctrl+C в проводнике.
+    """Кладёт в буфер ссылку на файл(ы) через CF_HDROP — как Ctrl+C в проводнике.
     Принимает строку или список. Возвращает True/False."""
     if isinstance(paths, str):
         paths = [paths]
-    paths = [str(p) for p in (paths or []) if str(p).strip()]
+    paths = [os.path.abspath(str(p).strip()) for p in (paths or []) if str(p).strip()]
     if not paths:
         return False
+    if os.name == "nt":
+        try:
+            import ctypes as _ct
+            from ctypes import wintypes as _wt
+            CF_HDROP = 15
+            GMEM_MOVEABLE = 0x0002
+            GMEM_ZEROINIT = 0x0040
+            # DROPFILES (20 байт): pFiles=20, pt=(0,0), fNC=0, fWide=1 (UTF-16LE)
+            header = (20).to_bytes(4, "little") + b"\x00" * 12 + (1).to_bytes(4, "little")
+            body = ("\x00".join(paths) + "\x00\x00").encode("utf-16le")
+            payload = header + body
+
+            user32 = _ct.windll.user32
+            kernel32 = _ct.windll.kernel32
+            kernel32.GlobalAlloc.argtypes = [_wt.UINT, _ct.c_size_t]
+            kernel32.GlobalAlloc.restype = _wt.HGLOBAL
+            kernel32.GlobalLock.argtypes = [_wt.HGLOBAL]
+            kernel32.GlobalLock.restype = _wt.LPVOID
+            kernel32.GlobalUnlock.argtypes = [_wt.HGLOBAL]
+            kernel32.GlobalFree.argtypes = [_wt.HGLOBAL]
+            user32.OpenClipboard.argtypes = [_wt.HWND]
+            user32.SetClipboardData.argtypes = [_wt.UINT, _wt.HANDLE]
+            user32.SetClipboardData.restype = _wt.HANDLE
+
+            hglob = kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len(payload))
+            if hglob:
+                ptr = kernel32.GlobalLock(hglob)
+                if ptr:
+                    _ct.memmove(ptr, payload, len(payload))
+                    kernel32.GlobalUnlock(hglob)
+                    opened = False
+                    for _ in range(10):
+                        if user32.OpenClipboard(None):
+                            opened = True
+                            break
+                        time.sleep(0.01)
+                    if opened:
+                        try:
+                            user32.EmptyClipboard()
+                            if user32.SetClipboardData(CF_HDROP, hglob):
+                                return True
+                        finally:
+                            user32.CloseClipboard()
+                kernel32.GlobalFree(hglob)
+        except Exception:
+            pass
     try:
-        win_paths = [p.replace("/", "\\\\") for p in paths]
+        win_paths = [p.replace("/", "\\") for p in paths]
         if len(win_paths) == 1:
-            ps_arg = "'" + win_paths[0] + "'"
+            ps_arg = "'" + win_paths[0].replace("'", "''") + "'"
         else:
-            ps_arg = "@(" + ",".join("'" + p + "'" for p in win_paths) + ")"
+            ps_arg = "@(" + ",".join("'" + p.replace("'", "''") + "'" for p in win_paths) + ")"
         proc = subprocess.run(
             ["powershell.exe", "-NoProfile", "-Command",
              f"Set-Clipboard -Path {ps_arg}"],
@@ -415,7 +543,8 @@ def _read_full_many(paths):
         if not _os.path.isfile(p):
             bad.append((p, "не файл"))
             continue
-        ext = _os.path.splitext(p)[1].lower()
+        _clean = re.sub(r"\.bak(?:[._][^/\\]*)?$", "", str(p), flags=re.IGNORECASE)
+        ext = _os.path.splitext(_clean)[1].lower()
         if not ext:
             bad.append((p, "без расширения"))
             continue
@@ -441,7 +570,15 @@ def _read_full_many(paths):
                 _cwd = "?"
             lines.append("")
             lines.append("💡 Относительные пути резолвятся от: " + _cwd)
-            lines.append("   Если файл в другом месте — укажи полный путь.")
+            lines.append('   Найти по имени: {"найти_файл": {"имя": "<имя_файла>"}}')
+        return chr(10).join(lines)
+
+    ok, dropped = _filter_read_full_by_limit(ok)
+    if not ok:
+        lines = ["❌ Слишком большие файлы (лимит 110 КБ на текстовые):"]
+        for p, sz in dropped:
+            lines.append(f"  • {p} ({sz / 1024:.1f} КБ)")
+        lines.append("💡 Читай частями через «читать_по_кб» или «читать_функцию».")
         return chr(10).join(lines)
 
     copied = _copy_file_to_clipboard(ok)
@@ -449,8 +586,11 @@ def _read_full_many(paths):
         return "❌ Не удалось положить в буфер (" + str(len(ok)) + " файлов)."
 
     msg = "[BUF] 📋 " + str(len(ok)) + " файлов в буфере обмена"
+    if dropped:
+        _dr_str = ", ".join(f"{_os.path.basename(p)} ({sz / 1024:.1f} КБ)" for p, sz in dropped)
+        msg += chr(10) + "   ⚠️ отброшены из-за лимита 110 КБ: " + _dr_str
     if bad:
-        _tail = ", ".join(p for p, _ in bad[:5])
+        _tail = ", ".join(f"{p} ({why})" for p, why in bad[:5])
         if len(bad) > 5:
             _tail += " ... и ещё " + str(len(bad) - 5)
         msg += chr(10) + "   ⚠️ пропущено " + str(len(bad)) + ": " + _tail
@@ -522,7 +662,15 @@ def read_full(args):
         return "Укажите 'путь'."
     import os as _os
     if not _os.path.exists(path):
-        return f"❌ Файл не найден: {path}"
+        _fname = _os.path.basename(str(path).rstrip("/\\"))
+        _parent = _os.path.dirname(str(path).rstrip("/\\")).replace("\\", "/") or "."
+        _hints = []
+        if _fname:
+            _hints.append(f'{{"найти_файл": {{"имя": "{_fname}"}}}}')
+        if _os.path.isdir(_parent):
+            _hints.append(f'{{"список_файлов": {{"путь": "{_parent}"}}}}')
+        _hint_block = ("\n💡 Как найти:\n```text\n" + "\n".join(_hints) + "\n```") if _hints else ""
+        return f"❌ Файл не найден: {path}{_hint_block}"
     if not _os.path.isfile(path):
         from _utils import not_a_file_msg
         return not_a_file_msg(path)
@@ -541,6 +689,14 @@ def read_full(args):
         supported = False
 
     if supported:
+        kept, dropped = _filter_read_full_by_limit([path])
+        if not kept:
+            sz = dropped[0][1] if dropped else 0
+            _win = str(path).replace("/", "\\")
+            return (
+                f"❌ Слишком большие файлы (лимит 110 КБ на текстовые): {path} ({sz / 1024:.1f} КБ)\n"
+                f'💡 Читай частями: {{"читать_по_кб": {{"путь": "{_win}", "кб": 30, "скролл": 0}}}}'
+            )
         # файл кладём в буфер (как Ctrl+C в проводнике)
         copied_as_file = _copy_file_to_clipboard(path)
         if not copied_as_file:
@@ -799,19 +955,22 @@ def read_kb(args):
     return f"{header}\n{'-' * 50}\n{text}{footer}"
 
 
-@register(["список_файлов", "файлы", "каталог", "показать_каталог", "список"])
+@register(["список_файлов", "список_папки", "показать_папку", "показать_файлы", "содержимое_папки", "файлы", "каталог", "показать_каталог", "список"])
 def list_files(args):
     """Листинг папки: имена, размеры, даты изменения.
 
     Параметры:
       путь     — папка или файл (по умолчанию текущая)
       скрытые  — если true, показывать файлы, начинающиеся с "."
+      бэкапы   — если true, показать ТОЛЬКО файлы *.bak_* (по умолчанию false — бэкапы скрыты). Алиасы: только_бэкапы, bak
       страница — номер страницы, 1-based (по умолчанию 1)
       размер   — элементов на странице (по умолчанию 100, максимум 500)
       маска    — glob-фильтр по имени файла/папки (*.py, checkpoint-*, *log*)
       рекурсивно — true: обходить подпапки. Показывает только файлы
                    с путями относительно «путь». Маска применяется
                    к имени и к относительному пути. По умолчанию false.
+      таймаут    — лимит времени сканирования в секундах (по умолчанию 30).
+                   Если папка огромная и время вышло, вернёт уже собранную часть.
 
     Постраничный вывод: если элементов больше «размер», показываются
     только текущая страница и навигация ▶/◀. На огромных папках
@@ -820,7 +979,7 @@ def list_files(args):
     Примеры:
       {"список_файлов": {"путь": "E:/Jericho"}}
       {"файлы": {"путь": "E:/Jericho", "скрытые": true, "страница": 2}}
-      {"список_файлов": {"путь": "E:/big", "размер": 300}}
+      {"список_файлов": {"путь": "E:/big", "размер": 300, "таймаут": 30}}
     """
     path = args.get("путь", "") or "."
     if not os.path.exists(path):
@@ -838,8 +997,15 @@ def list_files(args):
                 f"Изменён: {mtime}")
 
     show_hidden = args.get("скрытые", False)
+    only_backups = bool(args.get("бэкапы") or args.get("только_бэкапы") or args.get("bak"))
     mask = (args.get("маска", "") or "").strip()
     recursive = bool(args.get("рекурсивно", False))
+    try:
+        scan_timeout = float(args.get("таймаут", 30) or 30)
+    except (TypeError, ValueError):
+        scan_timeout = 30.0
+    if scan_timeout <= 0:
+        scan_timeout = 30.0
 
     # --- параметры пагинации ---
     try:
@@ -857,53 +1023,106 @@ def list_files(args):
     if page_size > 500:
         page_size = 500
 
-    # --- быстрый первый проход: только имена и типы ---
-    dirs_all = []
-    files_all = []
-    if recursive:
-        try:
-            for root, dirs, files in os.walk(path):
-                if not show_hidden:
-                    dirs[:] = [d for d in dirs if not d.startswith(".")]
-                # Добавляем папки (кроме корневой, если она уже учтена, но os.walk даёт вложенные)
-                rel_root = os.path.relpath(root, path)
-                if rel_root != ".":
-                    dirs_all.append(rel_root)
-                for fn in files:
-                    if not show_hidden and fn.startswith("."):
-                        continue
-                    full = os.path.join(root, fn)
-                    files_all.append(os.path.relpath(full, path))
-        except PermissionError:
-            return f"❌ Нет доступа: {path}"
+    # --- быстрый первый проход: только имена и типы (с кешем TTL 300с и лимитом scan_timeout) ---
+    global _LIST_FILES_CACHE
+    try:
+        _LIST_FILES_CACHE
+    except NameError:
+        _LIST_FILES_CACHE = {}
+
+    _mask_has_bak = "bak" in mask.lower()
+    _cache_key = (os.path.normcase(os.path.abspath(path)), bool(show_hidden), only_backups, _mask_has_bak, mask, recursive)
+    _now_mono = time.monotonic()
+    _cached = _LIST_FILES_CACHE.get(_cache_key)
+    from_cache = False
+
+    if _cached is not None and (_now_mono - _cached[0]) < 300.0:
+        dirs_all, files_all, timed_out, hidden_bak_count = _cached[1], _cached[2], _cached[3], _cached[4]
+        from_cache = True
     else:
-        try:
-            with os.scandir(path) as it:
-                for entry in it:
-                    if not show_hidden and entry.name.startswith("."):
-                        continue
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            dirs_all.append(entry.name)
-                        else:
-                            files_all.append(entry.name)
-                    except OSError:
-                        continue
-        except PermissionError:
-            return f"❌ Нет доступа: {path}"
+        dirs_all = []
+        files_all = []
+        timed_out = False
+        hidden_bak_count = 0
+        t_scan_start = time.monotonic()
+        scanned_count = 0
 
-    if mask:
-        import fnmatch
+        def _is_bak_name(fn: str) -> bool:
+            return ".bak_" in fn.lower()
+
         if recursive:
-            files_all = [n for n in files_all
-                         if fnmatch.fnmatch(n, mask)
-                         or fnmatch.fnmatch(os.path.basename(n), mask)]
+            try:
+                for root, dirs, files in os.walk(path):
+                    if not show_hidden:
+                        dirs[:] = [d for d in dirs if not d.startswith(".")]
+                    if not only_backups:
+                        rel_root = os.path.relpath(root, path)
+                        if rel_root != ".":
+                            dirs_all.append(rel_root)
+                    for fn in files:
+                        if not show_hidden and fn.startswith("."):
+                            continue
+                        is_bak = _is_bak_name(fn)
+                        if only_backups:
+                            if not is_bak:
+                                continue
+                        elif is_bak and not _mask_has_bak:
+                            hidden_bak_count += 1
+                            continue
+                        full = os.path.join(root, fn)
+                        files_all.append(os.path.relpath(full, path))
+                        scanned_count += 1
+                        if scanned_count % 200 == 0 and (time.monotonic() - t_scan_start) >= scan_timeout:
+                            timed_out = True
+                            break
+                    if timed_out or (time.monotonic() - t_scan_start) >= scan_timeout:
+                        timed_out = True
+                        break
+            except PermissionError:
+                return f"❌ Нет доступа: {path}"
         else:
-            dirs_all = [n for n in dirs_all if fnmatch.fnmatch(n, mask)]
-            files_all = [n for n in files_all if fnmatch.fnmatch(n, mask)]
+            try:
+                with os.scandir(path) as it:
+                    for entry in it:
+                        if not show_hidden and entry.name.startswith("."):
+                            continue
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if not only_backups:
+                                    dirs_all.append(entry.name)
+                            else:
+                                is_bak = _is_bak_name(entry.name)
+                                if only_backups:
+                                    if not is_bak:
+                                        continue
+                                elif is_bak and not _mask_has_bak:
+                                    hidden_bak_count += 1
+                                    continue
+                                files_all.append(entry.name)
+                        except OSError:
+                            continue
+                        scanned_count += 1
+                        if scanned_count % 200 == 0 and (time.monotonic() - t_scan_start) >= scan_timeout:
+                            timed_out = True
+                            break
+            except PermissionError:
+                return f"❌ Нет доступа: {path}"
 
-    dirs_all.sort(key=lambda n: n.lower())
-    files_all.sort(key=lambda n: n.lower())
+        if mask:
+            import fnmatch
+            if recursive:
+                files_all = [n for n in files_all
+                             if fnmatch.fnmatch(n, mask)
+                             or fnmatch.fnmatch(os.path.basename(n), mask)]
+            else:
+                dirs_all = [n for n in dirs_all if fnmatch.fnmatch(n, mask)]
+                files_all = [n for n in files_all if fnmatch.fnmatch(n, mask)]
+
+        dirs_all.sort(key=lambda n: n.lower())
+        files_all.sort(key=lambda n: n.lower())
+        if len(_LIST_FILES_CACHE) > 64:
+            _LIST_FILES_CACHE.clear()
+        _LIST_FILES_CACHE[_cache_key] = (time.monotonic(), dirs_all, files_all, timed_out, hidden_bak_count)
 
     total = len(dirs_all) + len(files_all)
     total_pages = max(1, (total + page_size - 1) // page_size)
@@ -945,9 +1164,15 @@ def list_files(args):
     if os.path.normpath(_abs) != os.path.normpath(path):
         _header += f"  (из «{path}»)"
     out = [_header]
+    _to_note = f" [⏱ прервано по таймауту {scan_timeout:g}с — показаны первые найденные]" if timed_out else ""
+    _bak_note = ""
+    if only_backups:
+        _bak_note = " (только бэкапы)"
+    elif hidden_bak_count > 0:
+        _bak_note = f" (скрыто бэкапов: {hidden_bak_count} — показать: \"бэкапы\": true)"
     out.append(f"   папок: {len(dirs_all)}, файлов: {len(files_all)}, "
                f"всего: {total}"
-               + (" (рекурсивно)" if recursive else ""))
+               + (" (рекурсивно)" if recursive else "") + _bak_note + _to_note)
     if total_pages > 1:
         _to = min(end_idx, total)
         out.append(f"   страница {page}/{total_pages}, "
@@ -988,8 +1213,10 @@ def rewrite(args):
 
     Параметры:
       путь                — путь к файлу (обязательный)
-      содержание          — новый текст (обязательный), алиасы: содержимое, текст
+      содержание          — новый текст, алиасы: содержимое, текст
+      из_файла            — путь к исходному файлу для копирования (делегирует в копировать_файл с перезаписью), алиасы: из, источник
       подтвердить_потерю  — true: разрешить перезапись, если новый текст меньше старого
+      без_проверки        — true: пропустить проверку синтаксиса перед записью
 
     Пример:
       {"переписать": {"путь": "E:/out.txt", "содержание": "привет"}}
@@ -1001,6 +1228,20 @@ def rewrite(args):
     ok, err = _check_write_path(path)
     if not ok:
         return f"⛔ Запись в системную папку {err} запрещена" if (":\\" in err or ":/" in err) else f"⛔ Запись запрещена: {err}"
+
+    from pathlib import Path as _Path
+    _src_file = args.get("из_файла") or args.get("из") or args.get("источник")
+    if _src_file:
+        try:
+            if path and _Path(path).is_file():
+                from _actions.tools_backups import create_backup
+                _bk = create_backup({"путь": path})
+                if not str(_bk).startswith("✅"):
+                    return f"⛔ Бэкап не создан, запись отменена: {_bk}"
+        except Exception as _e:
+            return f"⛔ Бэкап не создан, запись отменена: {_e}"
+        from _actions.files_ops import copy_item
+        return copy_item({"откуда": _src_file, "куда": path, "перезаписать": True})
     
     _content = args.get("содержание")
     if _content is None:
@@ -1009,12 +1250,28 @@ def rewrite(args):
         _content = args.get("текст", "")
         
     from pathlib import Path as _Path
+    _skip_syn = bool(args.get("без_проверки"))
+    if path and not _skip_syn:
+        from _actions.files_replace import _check_code_syntax
+        _syn_err = _check_code_syntax(str(_content), _Path(path))
+        if _syn_err:
+            return (
+                _syn_err
+                + "\n💡 Подсказка: не перезаписывай файл целиком — для ювелирной правки используй «заменить_текст» или «заменить_функцию»."
+            )
+
     if path and _Path(path).is_file():
         _old_size = _Path(path).stat().st_size
         _new_size = len(str(_content).encode('utf-8'))
         if _new_size < _old_size and not args.get("подтвердить_потерю"):
-            return (f"⚠️ Новое содержимое ({_new_size} Б) меньше старого ({_old_size} Б).\n"
-                    f"Возможна случайная потеря данных. Если это намеренно, добавь параметр: \"подтвердить_потерю\": true.")
+            _p_clean = str(path).replace("\\", "/")
+            return (
+                f"⚠️ Новое содержимое ({_new_size} Б) меньше старого ({_old_size} Б).\n"
+                f"Возможна случайная потеря данных — полное переписывание чревато новыми ошибками.\n"
+                f"💡 Для точечной правки используй «заменить_текст» (или «заменить_функцию»):\n"
+                f"   {{\"заменить_текст\": {{\"путь\": \"{_p_clean}\", \"найти\": \"...\", \"заменить\": \"...\"}}}}\n"
+                f"Если сокращение файла намеренное, добавь параметр: \"подтвердить_потерю\": true."
+            )
 
     # Бэкап существующего файла перед перезаписью (как у заменить_текст).
     # Если бэкап не удался — запись отменяем, файл не трогаем.
@@ -1029,7 +1286,7 @@ def rewrite(args):
     return write_file(path, _content)
 
 
-@register(["добавить", "дописать_файл", "записать_в_файл", "создать_файл"])
+@register(["добавить", "дописать", "дописать_файл", "записать", "записать_в_файл", "создать_файл"])
 def append_(args):
     """Дописать текст в конец файла (создаст, если файла нет).
 

@@ -91,10 +91,20 @@ def _decode_audio(video_path, sr=16000):
 
 def _default_model_dir():
     try:
-        from _config import WHISPER_DIR
-        return Path(WHISPER_DIR)
+        import _config
+        p = _config._opt_path("whisper_dir")
+        if str(p) not in ("", ".") and p.is_dir():
+            return p
+        asked = _config.ensure_path(
+            "whisper_dir",
+            prompt="🎙️ Путь к папке модели Whisper не задан. Введи путь (сохранится в config.json): ",
+            kind="dir",
+        )
+        if asked:
+            return asked
     except Exception:
-        return Path(r"E:/JerichoSoft/models/whisper-large-v3-turbo")
+        pass
+    return Path("")
 
 
 def _fmt_ts(sec):
@@ -132,6 +142,105 @@ def _progress_bar(cur, total, width=28):
 def _clear_line():
     sys.stdout.write("\r" + " " * 90 + "\r")
     sys.stdout.flush()
+
+
+def _transcribe_core(args: dict):
+    """Общий движок faster-whisper."""
+    if isinstance(args, str):
+        args = {"путь": args} if args.strip() else {}
+    elif not isinstance(args, dict):
+        args = {}
+    video = args.get("видео") or args.get("путь") or args.get("файл")
+    if not video:
+        return None, "Ошибка: нужен путь к видео или аудио (параметр 'путь' / 'видео')"
+    vp = Path(video)
+    if not vp.exists():
+        return None, "Файл не найден: " + str(vp)
+    raw_lang = str(args.get("язык") if args.get("язык") is not None else "ru").strip()
+    lang = None if raw_lang.lower() in ("", "auto", "авто", "none") else raw_lang
+    compute = str(args.get("качество") or "int8")
+    model_dir = args.get("модель") or str(_default_model_dir())
+    if not model_dir or model_dir == "." or not Path(model_dir).is_dir():
+        return None, "Папка модели Whisper не задана или не найдена (настрой whisper_dir через {\"настроить\": {}})"
+    _register_nvidia_dlls()
+    print("\u23f3 декодирую аудио через ffmpeg...", flush=True)
+    t0 = time.time()
+    audio, err = _decode_audio(str(vp))
+    if err:
+        return None, "Ошибка декодирования: " + err
+    if audio is None or len(audio) == 0:
+        return None, "Ошибка: пустое аудио"
+    dec_sec = time.time() - t0
+    audio_dur = len(audio) / 16000.0
+    print("\u2705 аудио: %.1f сек (декодировано за %.1f сек)" % (audio_dur, dec_sec), flush=True)
+    try:
+        from faster_whisper import WhisperModel
+    except Exception as e:
+        return None, "Ошибка импорта faster-whisper: " + str(e)
+    print("\u23f3 загружаю модель (%s, cuda)..." % compute, flush=True)
+    t1 = time.time()
+    try:
+        model = WhisperModel(model_dir, device="cuda", compute_type=compute)
+    except Exception as e:
+        return None, "Ошибка загрузки модели: " + str(e)
+    load_sec = time.time() - t1
+    print("\u2705 модель загружена за %.1f сек" % load_sec, flush=True)
+    print("\u23f3 распознаю речь (язык: %s). Первый сегмент может появиться через 10-20 сек..." % (lang or "auto"), flush=True)
+    t2 = time.time()
+    try:
+        task = str(args.get("задача") or "transcribe").strip().lower()
+        if task != "transcribe":
+            return None, "Ошибка: задача 'translate' не поддерживается (перевод отключён)"
+        segments, info = model.transcribe(audio, language=lang, task="transcribe", beam_size=5, vad_filter=True)
+        det_lang = getattr(info, "language", None) or "?"
+        det_prob = getattr(info, "language_probability", None)
+        try:
+            total_dur = float(info.duration) if info and info.duration else audio_dur
+        except Exception:
+            total_dur = audio_dur
+        items = []
+        last_pct = -1
+        for seg in segments:
+            text = seg.text.strip()
+            if text:
+                items.append((seg.start, seg.end, text))
+            if total_dur > 0:
+                cur = float(seg.end)
+                pct = min(100, max(0, int(cur / total_dur * 100.0)))
+                if pct != last_pct:
+                    _progress_bar(cur, total_dur)
+                    last_pct = pct
+        _clear_line()
+    except Exception as e:
+        _clear_line()
+        return None, "Ошибка транскрипции: " + str(e)
+    tr_sec = time.time() - t2
+    if not items:
+        return None, "Не удалось распознать речь (0 сегментов)"
+    return {"vp": vp, "lang": lang, "items": items, "audio_dur": audio_dur, "dec_sec": dec_sec, "load_sec": load_sec, "tr_sec": tr_sec, "det_lang": det_lang, "det_prob": det_prob}, None
+
+
+@register(["распознавание_речи", "распознать_речь", "речь_в_текст"])
+def speech_to_text(args: dict) -> str:
+    """Распознать речь из аудио или видео через faster-whisper и вернуть текст напрямую без создания файла."""
+    if isinstance(args, str):
+        args = {"путь": args} if args.strip() else {}
+    elif not isinstance(args, dict):
+        args = {}
+    res, err = _transcribe_core(args)
+    if err:
+        return err
+    items = res["items"]
+    if bool(args.get("таймкоды", False)):
+        body = chr(10).join("[%s -> %s] %s" % (_fmt_ts(s), _fmt_ts(e), t) for s, e, t in items)
+    else:
+        body = " ".join(t for _, _, t in items)
+    det_lang = res["det_lang"]
+    det_prob = res["det_prob"]
+    lang = res["lang"]
+    det_str = str(det_lang) + ((" (%.2f)" % det_prob) if isinstance(det_prob, (int, float)) else "")
+    warn = (chr(10) + "⚠️ модель определила язык: " + det_str + ", ожидался: " + lang) if str(det_lang).lower() != lang.lower() else ""
+    return f"🗣️ Распознанный текст ({res['vp'].name}, {_fmt_mmss(res['audio_dur'])}, язык: {det_str}):\n{body}{warn}"
 
 
 @register(["автосубтитры", "распознать_видео", "видео_в_текст", "транскрибировать"])

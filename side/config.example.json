@@ -16,7 +16,8 @@
     "ffprobe_exe": "",
     "ffmpeg_exe": "",
     "7z_exe": "",
-    "whisper_dir": ""
+    "whisper_dir": "",
+    "videos_dir": ""
   },
   "network": {
     "tor_port": 9150,

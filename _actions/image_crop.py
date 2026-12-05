@@ -1,4 +1,4 @@
-"""Кроп региона картинки -> буфер или файл."""
+"""Кроп региона картинки в контекст или файл."""
 from pathlib import Path
 
 from _actions import register

@@ -7,12 +7,19 @@ from pathlib import Path
 from _actions import register
 
 
+def _ps_b64_expr(s):
+    import base64
+    raw = base64.b64encode(str(s).encode("utf-8")).decode("ascii")
+    return f"[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{raw}'))"
+
+
 def _read_lnk(target_path):
     """Читает один .lnk через WScript.Shell. Возвращает dict или None."""
-    p = str(target_path).replace("'", "''")
     ps = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "$OutputEncoding = [System.Text.Encoding]::UTF8; "
         "$ws = New-Object -ComObject WScript.Shell; "
-        "$s = $ws.CreateShortcut('" + p + "'); "
+        "$s = $ws.CreateShortcut(" + _ps_b64_expr(target_path) + "); "
         "Write-Output $s.TargetPath; "
         "Write-Output $s.Arguments; "
         "Write-Output $s.WorkingDirectory; "
@@ -42,15 +49,15 @@ def _read_lnk(target_path):
 
 def _write_lnk(lnk_path, target, arguments="", workdir="", description=""):
     """Создаёт/перезаписывает .lnk. Возвращает (ok, msg)."""
-    def _q(s):
-        return str(s).replace("'", "''")
     ps = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "$OutputEncoding = [System.Text.Encoding]::UTF8; "
         "$ws = New-Object -ComObject WScript.Shell; "
-        "$s = $ws.CreateShortcut('" + _q(lnk_path) + "'); "
-        "$s.TargetPath = '" + _q(target) + "'; "
-        "$s.Arguments = '" + _q(arguments) + "'; "
-        "$s.WorkingDirectory = '" + _q(workdir) + "'; "
-        "$s.Description = '" + _q(description) + "'; "
+        "$s = $ws.CreateShortcut(" + _ps_b64_expr(lnk_path) + "); "
+        "$s.TargetPath = " + _ps_b64_expr(target) + "; "
+        "$s.Arguments = " + _ps_b64_expr(arguments) + "; "
+        "$s.WorkingDirectory = " + _ps_b64_expr(workdir) + "; "
+        "$s.Description = " + _ps_b64_expr(description) + "; "
         "$s.Save()"
     )
     try:
@@ -83,7 +90,7 @@ def _fmt_one(name, info, show_all=False):
     return chr(10).join(lines)
 
 
-@register(["куда_ссылается", "разобрать_ярлык", "ярлык"])
+@register(["куда_ссылается", "прочитать_ярлык", "читать_ярлык", "инфо_ярлыка", "разобрать_ярлык", "ярлык"])
 def where_shortcut(args):
     """Куда указывает ярлык (.lnk).
 

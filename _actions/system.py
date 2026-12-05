@@ -147,7 +147,7 @@ def _collapse_tqdm(text: str) -> str:
 
     # 3) Убираем промежуточные кадры одного tqdm-бара (оставляем финальный 100%)
     # или серии одинаковых шаблонов (когда кастомный tqdm без \r).
-    tqdm_pat = re.compile(r'^.{0,40}\d+%\|[█▏▎▍▌▋▊▉\s]+\|\s*\d+/\d+')
+    tqdm_pat = re.compile(r'^.{0,40}\d+%\|[█▏▎▍▌▋▊▉\s]+\|\s*[\d.]+[kMGT]?/[\d.]+[kMGT]?')
     filtered = []
     for line in out_lines:
         if tqdm_pat.match(line):
@@ -282,8 +282,6 @@ def run_python(args):
         return "Ошибка: не указан скрипт"
 
     _FORBIDDEN = [
-        (re.compile(r"\beval\s*\("), "eval("),
-        (re.compile(r"\bexec\s*\("), "exec("),
         (re.compile(r"\b(?:import|from)\s+(?:win32com|pythoncom|comtypes)\b"),
          "win32com"),
     ]
@@ -314,7 +312,7 @@ def run_python(args):
         ),
         "win32com": (
             'COM/ActiveX (win32com, pythoncom, comtypes) — через встроенные команды:\n'
-            '   {"создать_ярлык": {...}}  — ярлык .lnk\n'
+            '   {"куда_ссылается": {...}} / {"создать_ярлык": {...}}  — прочитать/создать ярлык .lnk\n'
             '   {"озвучить": {"текст": "..."}} — речь\n'
             '   {"скачать": {"url": "..."}} — файл по URL\n'
             '   Если нужно другое — уточни у оператора.'
@@ -353,9 +351,21 @@ def run_python(args):
             else:
                 import shlex as _shlex_py2
                 try:
-                    explicit_args = _shlex_py2.split(_s, posix=True)
+                    _raw_tokens = _shlex_py2.split(_s, posix=False)
                 except ValueError:
-                    explicit_args = _s.split()
+                    _raw_tokens = _s.split()
+                explicit_args = []
+                for _tok in _raw_tokens:
+                    _tok = _tok.strip()
+                    if (len(_tok) >= 2 and _tok[0] == _tok[-1]
+                            and _tok[0] in ('"', "'")):
+                        _tok = _tok[1:-1]
+                    elif "=" in _tok:
+                        _k, _v = _tok.split("=", 1)
+                        if (len(_v) >= 2 and _v[0] == _v[-1]
+                                and _v[0] in ('"', "'")):
+                            _tok = _k + "=" + _v[1:-1]
+                    explicit_args.append(_tok)
         else:
             explicit_args = [str(_args_raw)]
 
@@ -403,6 +413,14 @@ def run_python(args):
     env = os.environ.copy()
     env['PYTHONIOENCODING'] = 'utf-8'
     env['PYTHONUNBUFFERED'] = '1'
+    env['ANYJSON_CHILD'] = '1'
+    env['ANYJSON_AGENT'] = AGENT_NAME
+    try:
+        from _config import AGENT_NAME as _CUR_AGENT
+        if _CUR_AGENT:
+            env['ANYJSON_AGENT_NAME'] = str(_CUR_AGENT)
+    except Exception:
+        pass
     # tqdm не подавляем: его вывод обновляет таймер тишины, иначе скрипт,
     # который долго считает между print-ами, будет убит по "тишине".
     # В финальном выводе tqdm-серии сжимает _collapse_tqdm.
@@ -436,16 +454,18 @@ def run_python(args):
     killed_timeout = [False]
     start_time = time.time()
 
+    _is_daemon = os.environ.get("ANYJSON_WEB_DAEMON") == "1"
     def reader():
         try:
             for line in proc.stdout:
                 last_output[0] = time.time()
                 output_lines.append(line.rstrip('\n'))
-                try:
-                    print(line, end='')
-                    sys.stdout.flush()
-                except Exception:
-                    pass
+                if not _is_daemon:
+                    try:
+                        print(line, end='')
+                        sys.stdout.flush()
+                    except Exception:
+                        pass
         except Exception:
             pass
 
@@ -566,6 +586,10 @@ def run_python(args):
     _syn_hint = ""
     if "SyntaxError" in output or "IndentationError" in output:
         _syn_hint = ("\n\n💡 Ошибка синтаксиса. Частые причины:\n"
+                     "   • Файл правился полной перезаписью («переписать») "
+                     "или самодельным патч-скриптом — для ювелирной правки "
+                     "существующего кода используй «заменить_текст» или "
+                     "«заменить_функцию» (с проверкой AST и бэкапом).\n"
                      "   • Внутри <<<...>>> три пустые строки подряд — "
                      "тело обрезается.\n"
                      "   • В теле встретился литерал >>> (например, "
@@ -595,7 +619,7 @@ def run_python(args):
         )
 
     _mod_hint = ""
-    _mm = re.search(r"(?:ModuleNotFoundError|ImportError):\s*No module named ['\"]([^'\"]+)['\"]", output)
+    _mm = re.search(r"No module named ['\"]([^'\"]+)['\"]", output)
     if _mm:
         try:
             from _executor import _format_missing_module
@@ -604,6 +628,16 @@ def run_python(args):
                 _mod_hint = "\n\n" + _fmt
         except Exception:
             pass
+
+    _net_retry_hint = ""
+    if "port=443): Max retries exceeded with url" in output:
+        _net_retry_hint = (
+            "\n\n💡 Сетевой таймаут / блокировка HTTPS (port=443: Max retries exceeded).\n"
+            "   Вместо прямых запросов из Python используй встроенные команды anyjson — в них работает умная система пробования с разных IP (прямое соединение → Zapret DPI → Tor → HTTPS/SOCKS-прокси):\n"
+            "   • прочитать веб-страницу: {\"веб_страница\": {\"адрес\": \"https://...\"}}\n"
+            "   • выполнить HTTP-запрос: {\"веб_запрос\": {\"адрес\": \"https://...\"}}\n"
+            "   • скачать файл на диск: {\"скачать\": {\"адрес\": \"https://...\", \"путь\": \"E:/Jericho/file.txt\"}}"
+        )
 
     _saved_info = None
     if _out_file and not _looks_err:
@@ -669,10 +703,10 @@ def run_python(args):
             _empty_note = f"\n\n(в '{_out_file}' не сохранял — скрипт упал)"
         return "Скрипт выполнен без вывода." + _time_suffix + _empty_note
     if _out_file and _looks_err:
-        return (truncate_output(output) + _syn_hint + _assert_hint + _mod_hint
+        return (truncate_output(output) + _syn_hint + _assert_hint + _mod_hint + _net_retry_hint
                 + _time_suffix
                 + f"\n\n(в '{_out_file}' не сохранял — скрипт упал)")
-    return truncate_output(output) + _syn_hint + _assert_hint + _mod_hint + _time_suffix
+    return truncate_output(output) + _syn_hint + _assert_hint + _mod_hint + _net_retry_hint + _time_suffix
 
 
 # ============================================================

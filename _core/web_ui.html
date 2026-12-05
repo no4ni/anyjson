@@ -89,6 +89,8 @@ body:not(.streaming) .gen-timer{display:none}
 /* Сброс сессии: компактная кнопка в правом верхнем углу карточки «Агент» */
 .reset-btn{position:absolute;top:10px;right:10px;padding:4px 8px;font-size:13px;line-height:1}
 .reset-btn:hover{color:var(--red);border-color:var(--red);box-shadow:0 0 10px rgba(248,113,113,.25)}
+.reload-btn{position:absolute;top:10px;right:44px;padding:4px 8px;font-size:13px;line-height:1}
+.reload-btn:hover{color:var(--cyan);border-color:var(--cyan);box-shadow:0 0 10px rgba(34,211,238,.25)}
 /* Живой статус активности агента */
 .act{display:flex;align-items:center;gap:8px;font:12px var(--mono);color:var(--muted)}
 .act-dot{width:8px;height:8px;border-radius:50%;background:var(--dim);flex:none}
@@ -185,6 +187,7 @@ body.streaming .send{display:none} body.streaming .stop{display:block}
   <aside class="rail">
     <div class="card" style="position:relative">
       <h3>Агент</h3>
+      <button class="tbtn reload-btn" id="reloadDaemonBtn" title="Перезапустить демона (применить правки кода без потери чата)">⚡</button>
       <button class="tbtn reset-btn" id="resetSessionBtn" title="Сбросить сессию">🔄</button>
       <div class="agent"><div class="avatar">А</div><div><div class="nm">Аниджсон</div><div class="tg">● persistent daemon</div></div></div>
     </div>
@@ -295,8 +298,8 @@ function renderAssistant(t){finalizeThought();assistantRaw+=t;
   curAssistant._caret=document.createElement('span');curAssistant._caret.className='caret';b.appendChild(curAssistant._caret);}
  const c=clean(t);curAssistant._textNode.appendData(c);curAssistant._raw=(curAssistant._raw||'')+c;scroll();}
 function finalizeStreams(){finalizeThought();if(curAssistant){curAssistant.classList.remove('streaming');const b=curAssistant.querySelector('.mbody');b.style.whiteSpace='';b.innerHTML=fmt(assistantRaw);curAssistant._raw=clean(assistantRaw);curAssistant=null;assistantRaw='';}}
-function setStreaming(v){streaming=v;document.body.classList.toggle('streaming',v);$('#statusText').textContent=v?'генерация…':'демон онлайн';$('#actText').textContent=v?'генерация…':'ожидание';
- if(v){genStart=performance.now();if(genTimerId)clearInterval(genTimerId);genTimerId=setInterval(()=>{const s=(performance.now()-genStart)/1000;$('#genTimer').textContent=s.toFixed(1)+'s';},100);}else{if(genTimerId){clearInterval(genTimerId);genTimerId=null;}$('#genTimer').textContent='';}}
+function setStreaming(v){streaming=v;document.body.classList.toggle('streaming',v);$('#actText').textContent=v?'генерация…':'ожидание';
+ if(v){$('#statusText').textContent='генерация…';genStart=performance.now();if(genTimerId)clearInterval(genTimerId);genTimerId=setInterval(()=>{const s=(performance.now()-genStart)/1000;$('#genTimer').textContent=s.toFixed(1)+'s';},100);}else{if(genTimerId){clearInterval(genTimerId);genTimerId=null;}$('#genTimer').textContent='';$('#statusText').textContent=genStart?'готово за '+((performance.now()-genStart)/1000).toFixed(1)+'s':'демон онлайн';}}
 function renderProgress(t){if(!curProgress){curProgress=document.createElement('article');curProgress.className='msg tool progress';curProgress.innerHTML='<header><span class="ric">⏳</span><span class="rname">ПРОГРЕСС</span><span class="rtime">'+now()+'</span></header><div class="mbody"><pre></pre></div>';chat.appendChild(curProgress);}curProgress.querySelector('pre').textContent=clean(t);$('#actText').textContent='инструмент';$('#actLast').textContent=clean(t).slice(0,90);scroll();}
 function clearProgress(){if(curProgress){curProgress.remove();curProgress=null;}}
 function finish(){if(es){es.close();es=null;}clearProgress();finalizeStreams();setStreaming(false);}
@@ -347,6 +350,7 @@ function autoGrow(){input.style.height='auto';input.style.height=Math.min(input.
 input.addEventListener('input',()=>{autoGrow();try{localStorage.setItem('aj_draft',input.value);}catch(_){}});
 document.addEventListener('click',e=>{const c=e.target.closest('[data-say]');if(c){input.value=c.dataset.say;try{localStorage.setItem('aj_draft',input.value);}catch(_){}input.focus();autoGrow();}});
 
+$('#reloadDaemonBtn').onclick=async()=>{const btn=$('#reloadDaemonBtn');if(btn.disabled)return;btn.disabled=true;$('#statusText').textContent='перезапуск демона…';$('#actText').textContent='перезапуск…';try{const r=await fetch('/api/reload_daemon',{method:'POST'});const d=await r.json();if(r.ok&&d.status==='ok'){$('#statusText').textContent='демон перезапущен';$('#actText').textContent='ожидание';$('#actLast').textContent='демон переинициализирован (контекст сохранён)';}else{$('#statusText').textContent='ошибка демона';addMsg('error','Ошибка перезапуска демона: '+(d.error||r.status));}}catch(e){$('#statusText').textContent='ошибка сети';addMsg('error','Сеть: '+e.message);}finally{btn.disabled=false;}};
 $('#resetSessionBtn').onclick=async()=>{if(confirm('Сбросить сессию и обновить страницу? История чата будет полностью удалена.')){try{await fetch('/api/reset',{method:'POST'});}catch(_){}location.reload();}};
 
 fetch('/api/history').then(r=>r.json()).then(d=>{

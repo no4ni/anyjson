@@ -570,28 +570,7 @@ def main():
     # --- копируем баннер (+ память, если есть) одним куском, всегда ---
     try:
         import pyperclip as _pc2
-        _banner = (
-            f"Привет, {AGENT_NAME}! Я с радостью буду выполнять твои JSON.\n"
-            "Формат:\n"
-            "[произвольный текст]\n"
-            "```text\n"
-            '{"имя_команды": {"параметр": "значение"}}\n'
-            "   ↑ подставь любое, что придумаешь (команды и параметры — по-русски)\n"
-            "```\n"
-            "ИЛИ — inline-heredoc внутри JSON\n"
-            "(<<< и >>> прямо в значении, без экранирования):\n"
-            "```text\n"
-            '{"имя_команды": {"параметр": <<<\n'
-            "многострочное\n"
-            "значение\n"
-            ">>>}}\n"
-            "```\n"
-            "Внутри <<<...>>> не оставляй 3 пустые строки подряд.\n"
-            "[произвольный текст]\n\n"
-            "Несколько команд: ||| (последовательно; ||| вплотную к } предыдущей команды) или «параллельно» (одновременно, для зависимых шагов не годится).\n"
-            "С чего начать: {\"поиск_команд\": \"файлы\"} · {\"справка\": \"имя_команды\"}\n"
-            "Память (чат может сброситься): {\"запомнить\": \"важный факт\"} · {\"вспомнить\": \"\"}"
-        )
+        _banner = _cmd_parser.build_welcome_banner()
         _full = _banner
         if _inbox_text.strip():
             _full += "\n\n" + _inbox_text.strip()
@@ -820,7 +799,7 @@ def main():
                 empty_line_count = 0
                 prompt = "> "
                 if full_input:
-                    if _looks_like_python(buffer_copy):
+                    if _looks_like_python(buffer_copy) or getattr(_cmd_parser, "_is_bare_python_code", lambda x: False)(buffer_copy):
                         _run_as_python(full_input)
                     elif count_json_objects(buffer_copy) > 1:
                         # Несколько JSON без ||| — выполняем последовательно
@@ -879,13 +858,23 @@ def main():
         buffer.append(line)
         full_input = '\n'.join(buffer).strip()
 
+        # --- Голый Python ---
+        _is_py_now = False
+        try:
+            _is_py_now = bool(_cmd_parser._is_bare_python_code(full_input))
+        except Exception:
+            _is_py_now = _looks_like_python(full_input)
+        if _is_py_now:
+            if '\n' in line and len(buffer) == 1:
+                buffer.clear()
+                empty_line_count = 0
+                prompt = "> "
+                _cmd_parser.process_command_input(full_input)
+                continue
+            prompt = "... "
+            continue
         # --- Одиночная строка без {} ---
         if len(buffer) == 1 and not (line.lstrip().startswith(('{', '[')) or '{' in line):
-            if _looks_like_python(line):
-                # Питон: не выполняем сразу — копим в буфере до 2 пустых строк.
-                # Так вставка многострочного скрипта уходит одним куском.
-                prompt = "... "
-                continue
             _cmd_parser.process_command_input(line)
             buffer.clear()
             prompt = "> "

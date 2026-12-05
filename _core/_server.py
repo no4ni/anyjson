@@ -180,6 +180,7 @@ def _ensure_agent_daemon():
         env["PYTHONUNBUFFERED"] = "1"
         
         try:
+            env["ANYJSON_WEB_DAEMON"] = "1"
             _agent_process = subprocess.Popen(
                 [sys.executable, str(agent_py), "--daemon", AGENT_NAME],
                 stdin=subprocess.PIPE,
@@ -787,6 +788,31 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-type", "application/json; charset=utf-8")
             self.end_headers()
             self.wfile.write(b'{"status": "ok"}')
+            return
+        if parsed.path == "/api/reload_daemon":
+            global _agent_process
+            try:
+                with _agent_lock:
+                    if _agent_process is not None and _agent_process.poll() is None:
+                        try:
+                            _agent_process.terminate()
+                            _agent_process.wait(timeout=3)
+                        except Exception:
+                            try:
+                                _agent_process.kill()
+                            except Exception:
+                                pass
+                    _agent_process = None
+                _ensure_agent_daemon()
+                self.send_response(200)
+                self.send_header("Content-type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b'{"status": "ok"}')
+            except Exception as e:
+                self.send_response(500)
+                self.send_header("Content-type", "application/json; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(json.dumps({"status": "error", "error": str(e)}, ensure_ascii=False).encode("utf-8"))
             return
         if parsed.path != "/api/chat":
             self.send_error(404)

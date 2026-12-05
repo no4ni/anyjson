@@ -573,7 +573,12 @@ def find_file(root_path: str, search_name: str = "", search_content: str = "",
     _cache_mark = " (кэш)" if from_cache else ""
 
     if _found == 0:
-        _progress_line = f"❌ Ничего не найдено{_cache_mark}"
+        if only_files and not only_dirs:
+            _progress_line = f"❌ Файлов не найдено{_cache_mark}"
+        elif only_dirs and not only_files:
+            _progress_line = f"❌ Папок не найдено{_cache_mark}"
+        else:
+            _progress_line = f"❌ Ничего не найдено{_cache_mark}"
     elif _found >= _MAX_FOUND:
         _progress_line = (f"✅ Найдено ≥{_found} "
                           f"(достигнут потолок {_MAX_FOUND}){_cache_mark}")
@@ -620,8 +625,13 @@ def find_file(root_path: str, search_name: str = "", search_content: str = "",
         if search_mask:
             _crit.append(str(search_mask).strip())
         _crit_str = ("Искали: " + " | ".join(_crit)) if _crit else "(критерий не задан)"
+        _mode_hint = ""
+        if only_files and not only_dirs:
+            _mode_hint = "\n   💡 Если искали папку, используйте «найти_папку» или «найти_всё»."
+        elif only_dirs and not only_files:
+            _mode_hint = "\n   💡 Если искали файл, используйте «найти_файл» или «найти_всё»."
         return (f"{_progress_line}{prefix}  (корень: {root})\n"
-                f"   {_crit_str}")
+                f"   {_crit_str}{_mode_hint}")
 
     if len(found_entries) < target_num:
         _found_count = len(found_entries)
@@ -776,24 +786,26 @@ def find_file(root_path: str, search_name: str = "", search_content: str = "",
                 + '  — следующий результат (если есть)'
             )
 
-            _parts = []
-            if _has_more:
-                _parts.append("\n\n▶ Дальше (скролл 1): ```text")
-                _parts.append(
-                    f'{{"читать_по_кб": {{"путь": "{_path_fwd}", "кб": 1, "скролл": 1}}}}'
+            _more_paths_hint = ""
+            if "… и ещё " in _others:
+                _more_paths_hint = (
+                    '{"' + _cmd_name + '": {' + _search_args_str
+                    + ', "других_путей": ' + str(max(100, others_limit * 3)) + '}}'
+                    + '  — показать больше путей из списка'
                 )
-                _parts.append("```")
-                _parts.append(f"   (показан блок 1/{_total_blocks})")
+            _parts = []
             _parts.append("\n💡 Другие команды:")
             _parts.append("```text")
             _parts.append(
-                f'{{"читать": {{"путь": "{_path_fwd}"}}}}  — начало файла'
+                f'{{"прочитать_полностью": {{"путь": "{_path_fwd}"}}}}  — прочитать файл целиком'
             )
             _parts.append(
                 f'{{"осмотреть": {{"путь": "{_path_fwd}", "ключевые_слова": "..."}}}}  — поиск по содержимому'
             )
             if _next_hint:
                 _parts.append(_next_hint)
+            if _more_paths_hint:
+                _parts.append(_more_paths_hint)
             _parts.append("```")
             _footer = "\n".join(_parts)
 

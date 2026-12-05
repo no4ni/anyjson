@@ -365,7 +365,9 @@ def http_request(args):
                 return f"❌ В выдаче поиска нет id={_idx} (доступны: 0..{max(_search_results_cache.keys())})."
         except (TypeError, ValueError):
             return f"❌ Параметр id должен быть числом (получено: {_raw_id!r})."
-    custom_headers = args.get("заголовки", {})
+    custom_headers = args.get("заголовки") or {}
+    if not isinstance(custom_headers, dict):
+        custom_headers = {}
     body = args.get("тело", None)
     save_path = args.get("сохранить_как", None)
     proxy = args.get("прокси") or args.get("прокси_url")
@@ -392,6 +394,16 @@ def http_request(args):
             proxy = _fb_p
 
     headers = {**DEFAULT_HEADERS, **custom_headers}
+    _has_custom_ua = any(str(k).lower() == "user-agent" for k in custom_headers)
+    if not _has_custom_ua:
+        _host_low = _host_of(url)
+        if any(_host_low == d or _host_low.endswith("." + d) for d in (
+            "wikipedia.org", "wikisource.org", "wikimedia.org",
+            "wiktionary.org", "wikiquote.org", "wikidata.org", "wikibooks.org"
+        )):
+            headers["User-Agent"] = "AnyjsonClient/1.0 (https://example.org; contact@example.org)"
+        elif not headers.get("User-Agent"):
+            headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     proxies = proxy if proxy else None
     verify = args.get("проверять_ssl", True)
 

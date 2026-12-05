@@ -22,7 +22,12 @@ class SpectrogramCalculator:
             if audio.channels > 1:
                 audio = audio.set_channels(1)
             samples = np.array(audio.get_array_of_samples(), dtype=np.float32)
-            samples = samples / (2 ** 15)
+            max_amp = float(1 << (8 * max(1, int(audio.sample_width)) - 1))
+            samples = samples / max_amp
+            if len(samples):
+                peak = float(np.max(np.abs(samples)))
+                if peak > 1.0:
+                    samples = samples / peak
             self.sr = audio.frame_rate
             self.samples = samples
             return True

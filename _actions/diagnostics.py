@@ -38,7 +38,13 @@ _SYN = {
     "copy": ("копировать",),
     "move": ("переместить",),
     "create": ("создать",),
-    "run": ("запуск", "запустить"),
+    "run": ("запуск", "запустить", "выполнить"),
+    "execute": ("выполнить", "запустить", "запуск"),
+    "start": ("запуск", "запустить"),
+    "python": ("питон", "скрипт", "код"),
+    "script": ("скрипт", "питон"),
+    "shell": ("шелл", "терминал", "консоль", "запуск"),
+    "terminal": ("терминал", "шелл", "консоль", "запуск"),
     "help": ("справка",),
     "image": ("картинка", "изображение"),
     "picture": ("картинка", "изображение"),
@@ -335,8 +341,8 @@ def diagnostics(args):
 
     Параметры:
       сервис / подстрока — что искать (обязательный). Несколько
-                  формулировок можно перечислить через "/":
-                  "прочитать файл / открыть текст из файла / read file".
+                  формулировок можно перечислить через "/" или "|":
+                  "прочитать файл / открыть текст из файла | read file".
                   Команды сортируются по числу совпавших формулировок,
                   затем по обычной релевантности. Счётчик в выводе не показывается.
       где     — 'имя' | 'док' | 'параметр' | 'всё' (по умолчанию 'всё')
@@ -352,6 +358,9 @@ def diagnostics(args):
         q = (args.get("сервис") or args.get("подстрока") or args.get("запрос") or "").strip()
     elif isinstance(args, str):
         q = args.strip()
+        args = {}
+    else:
+        args = {}
     if not q:
         import random
         pool = []
@@ -456,9 +465,14 @@ def diagnostics(args):
                 e["score"] += sc * 0.4
                 e["queries"].add(qi)
         min_hits = len(words) if len(words) == 2 else max(2, (len(words) + 1) // 2)
-        return {k: v for k, v in agg_w.items() if len(v["queries"]) >= min_hits}
+        strict = {k: v for k, v in agg_w.items() if len(v["queries"]) >= min_hits}
+        if strict:
+            return strict
+        if len(words) >= 2 and agg_w:
+            return {k: {**v, "score": v["score"] * 0.5} for k, v in agg_w.items()}
+        return {}
 
-    parts = [p.strip() for p in q.split("/") if p.strip()]
+    parts = [p.strip() for p in _re.split(r"[/|]", q) if p.strip()]
     subqs = []
     seen_q = set()
     for p in parts:
@@ -648,11 +662,17 @@ def find_function(args):
 
     _base = pathlib.Path(__file__).resolve().parent.parent
     paths = []
+    _JS_EXTS = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx")
     p_arg = args.get("путь")
     if p_arg:
         p_p = pathlib.Path(p_arg)
-        if p_p.is_file(): paths = [p_p]
-        elif p_p.is_dir(): paths = list(p_p.rglob("*.py"))
+        if p_p.is_file():
+            paths = [p_p]
+        elif p_p.is_dir():
+            paths = list(p_p.rglob("*.py"))
+            if not paths:
+                for _ext in _JS_EXTS:
+                    paths.extend(p_p.rglob("*" + _ext))
     if not paths:
         paths = list((_base / "_actions").rglob("*.py")) + \
                 list((_base / "_core").rglob("*.py")) + \
@@ -660,7 +680,28 @@ def find_function(args):
 
     hits = []
     for f in paths:
-        if not f.exists(): continue
+        if not f.exists():
+            continue
+        if f.suffix.lower() in _JS_EXTS:
+            try:
+                src = f.read_text(encoding="utf-8")
+                from _actions.files_extra import _iter_js_functions
+                js_funcs = list(_iter_js_functions(src))
+            except Exception:
+                continue
+            for fn, s_line, e_line in js_funcs:
+                if _list_all:
+                    score = 50
+                else:
+                    score = _match_score(fn, name, exact, pat, is_alias=False)
+                    if score == 0:
+                        continue
+                try:
+                    rel = f.relative_to(_base)
+                except ValueError:
+                    rel = f
+                hits.append((score, str(rel), s_line + 1, fn, src, {"js_range": (s_line, e_line)}, list()))
+            continue
         try:
             src = f.read_text(encoding="utf-8")
             tree = ast.parse(src)
@@ -709,8 +750,13 @@ def find_function(args):
         out.append(f"   📄 {rel}:{lineno}")
         if with_body:
             lines = src.split("\n")
-            body = "\n".join(lines[node.lineno-1:node.end_lineno])
-            out.append("```python\n" + body + "\n```")
+            if isinstance(node, dict) and "js_range" in node:
+                _js_s, _js_e = node.get("js_range")
+                body = "\n".join(lines[_js_s:_js_e])
+                out.append("```js\n" + body + "\n```")
+            else:
+                body = "\n".join(lines[node.lineno-1:node.end_lineno])
+                out.append("```python\n" + body + "\n```")
     if len(hits) > limit:
         out.append(f"\n... и ещё {len(hits) - limit}")
     return "\n".join(out)

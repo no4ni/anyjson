@@ -167,10 +167,12 @@ def run_daemon(agent_name):
             continue
             
         try:
-            # Валидация входного JSON
-            cmd_obj = json.loads(line)
-            if not isinstance(cmd_obj, dict) or len(cmd_obj) != 1:
-                raise ValueError("Ожидается объект с одним ключом")
+            from _actions import cmd_parser as _cmd_parser_chk
+            if _cmd_parser_chk._extract_bare_python(line) is None and "|||" not in line:
+                # Валидация входного JSON
+                cmd_obj = json.loads(line)
+                if not isinstance(cmd_obj, dict) or len(cmd_obj) != 1:
+                    raise ValueError("Ожидается объект с одним ключом")
         except Exception as e:
             resp = {"status": "error", "error": f"Невалидный JSON на входе: {e}"}
             print(json.dumps(resp, ensure_ascii=False))

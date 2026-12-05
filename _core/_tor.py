@@ -99,7 +99,7 @@ def get_tor_error() -> str:
     return _last_tor_error or 'Tor не запущен. Проверь пути tor_executable / torrc: {"настроить": {}}'
 
 
-def start_tor(timeout: float = 15.0) -> bool:
+def start_tor(timeout: float = 45.0) -> bool:
     global _tor_process, _tor_available, _last_tor_error
     ready, pct, reason = get_tor_status()
     if ready:
@@ -144,7 +144,7 @@ def start_tor(timeout: float = 15.0) -> bool:
 
         ok = False
         t_start = time.monotonic()
-        eff_timeout = max(timeout, 18.0)
+        eff_timeout = max(timeout, 45.0)
         deadline = t_start + eff_timeout
         while True:
             ready_now, cur_pct, cur_reason = get_tor_status()

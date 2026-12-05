@@ -485,6 +485,30 @@ def _convert_image(args, src, dst):
     return f"✅ {dst}\n   {_fmt_size(dst.stat().st_size)}"
 
 
+def _convert_svg_to_image(args, src, dst):
+    if src.suffix.lower() != ".svg":
+        raise ValueError(f"❌ Рендер в картинку поддерживается только для .svg (получен {src.suffix})")
+    helper = Path(__file__).resolve().parent.parent / "side" / "svg_to_png.py"
+    if not helper.is_file():
+        raise ValueError(f"❌ Не найден скрипт рендера: {helper}")
+    w = str(int(args["ширина"])) if args.get("ширина") is not None else ""
+    h = str(int(args["высота"])) if args.get("высота") is not None else ""
+    zoom = str(float(args["масштаб"])) if args.get("масштаб") is not None else ""
+    bg_col = str(args["фон"]) if args.get("фон") is not None else ""
+    cmd = [sys.executable, str(helper), str(src), str(dst), w, h, zoom, bg_col]
+    _flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, creationflags=_flags)
+    if r.returncode != 0:
+        err = r.stderr or r.stdout or ""
+        if "No module named 'resvg_py'" in err or 'No module named "resvg_py"' in err:
+            raise ModuleNotFoundError("No module named 'resvg_py'", name="resvg_py")
+        raise ValueError(f"❌ Ошибка рендера SVG: {err.strip()[-800:]}")
+    if not dst.is_file():
+        return "❌ Файл не создан"
+    dims = (r.stdout or "").strip()
+    dim_str = f" ({dims})" if dims else ""
+    return f"✅ {dst}{dim_str}\n   {_fmt_size(dst.stat().st_size)}"
+
 def _convert_svg_to_lottie(args, src, dst):
     from _actions.lottie import convert_lottie
     l_args = {"вход": str(src), "выход": str(dst)}
@@ -549,6 +573,7 @@ def convert_cmd(args: dict) -> str:
       аудио     → аудио    mp3/wav/ogg/flac/aac/m4a/opus/...
       аудио     → картинка спектрограмма
       картинка  → картинка png ↔ jpg ↔ webp ↔ bmp ↔ tiff
+      svg       → картинка png/jpg/webp (через resvg_py)
       svg/html  → .lotty
       .lotty    → .mp4     видео
       .lotty    → .png     кадр (по расширению или "кадр": true)
@@ -622,6 +647,8 @@ def convert_cmd(args: dict) -> str:
             result = _convert_audio_to_image(args, src, dst)
         elif kind_src == "image" and kind_dst == "image":
             result = _convert_image(args, src, dst)
+        elif kind_src == "svg_html" and kind_dst == "image":
+            result = _convert_svg_to_image(args, src, dst)
         elif kind_src == "svg_html" and kind_dst == "lotty":
             result = _convert_svg_to_lottie(args, src, dst)
         elif kind_src == "lotty" and kind_dst == "video":

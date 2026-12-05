@@ -73,6 +73,7 @@ _CORE_SILENT = {"_py_guard"}
 # атрибуты модулей, которые нужно сохранить при reload
 _CORE_PRESERVE = {
     "_ps": ("_ps_cwd",),
+    "_net": ("_TOR_DOMAINS_CACHE",),
 }
 
 # атрибуты модулей _tools_*, которые нужно сохранить при reload
@@ -198,6 +199,21 @@ def reload_if_changed():
         _CORE_RELOAD_MTIMES.update(cur_core)
         return {"changed": changed_actions + changed_core,
                 "errors": syn_errors, "skipped": True}
+
+    if changed_actions:
+        try:
+            from _core._validate_imports import check_actions as _chk_act, format_report as _fmt_rep
+            _rep = _chk_act()
+            if _rep:
+                _RELOAD_MTIMES.update(cur_actions)
+                _CORE_RELOAD_MTIMES.update(cur_core)
+                return {
+                    "changed": changed_actions + changed_core,
+                    "errors": [_fmt_rep(_rep) + "\n💡 Добавь пакет в ALLOWED_THIRD (_core/_validate_imports.py) или вынеси код в side/."],
+                    "skipped": True,
+                }
+        except Exception:
+            pass
 
     core_warnings = _reload_core(changed_core) if changed_core else []
 

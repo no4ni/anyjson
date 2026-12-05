@@ -645,13 +645,16 @@ def _stop_zapret_if_started():
 
 @register(["смотреть_видео", "посмотреть_движение"])
 def watch_video(args):
-    """Кадр видео на середине реплики N + субтитр -> буфер.
+    """Кадр на середине реплики N + субтитр + временной след движения со стрелками направления.
     Параметры:
-      путь     — файл видео (обязательно)
-      номер    — индекс реплики (по умолчанию 0)
-      стрелки  — маркеры направления градиента яркости движения
-                 (не статический градиент — берётся с временного следа).
-                 true/false, по умолчанию TRUE. false — отключить
+      путь       — файл видео (обязательно)
+      номер      — индекс реплики (по умолчанию 0)
+      секунда    — момент в секундах (алиас: время; автовыбор ближайшей реплики)
+      стрелки    — маркеры направления градиента яркости движения
+                   (не статический градиент — берётся с временного следа).
+                   true/false, по умолчанию TRUE. false — отключить
+      сохранить  — путь для сохранения PNG
+      в_контекст — положить в контекст (по умолч. true, если "сохранить" не задан; иначе false)
     """
     video = args.get("путь") or args.get("видео")
     if not video:
@@ -663,18 +666,59 @@ def watch_video(args):
 
     _ensure_companion_srt(video)
 
+    save_arg = args.get("сохранить")
     _tc = args.get("в_контекст")
     if _tc is None:
-        _tc = args.get("в_буфер", True)
+        _tc = args.get("в_буфер")
+    if _tc is None:
+        _tc = not bool(save_arg)
     if isinstance(_tc, str):
         _tc = _tc.strip().lower() not in ("0", "false", "нет", "off", "")
-    if _tc is False:
-        return ("❌ смотреть_видео: \"в_контекст\": false не поддерживается — "
-                "результат идёт только в контекст. Убери параметр.")
+    if _tc is False and not save_arg:
+        return ("❌ смотреть_видео: \"в_контекст\": false требует \"сохранить\". "
+                "Либо убери в_контекст, либо задай \"сохранить\": \"путь.png\".")
+
+    _sec_raw = args.get("секунда")
+    if _sec_raw is None:
+        _sec_raw = args.get("время", args.get("sec", args.get("time")))
+    _sec_target = None
+    if _sec_raw is not None:
+        try:
+            _sec_target = float(_sec_raw)
+        except (TypeError, ValueError):
+            _sec_target = None
 
     _rep = args.get("номер")
     if _rep is None:
         _rep = args.get("реплика")
+    if _rep is None and _sec_target is not None:
+        _srt_p = Path(str(video)).with_suffix(".srt")
+        if _srt_p.is_file():
+            try:
+                import re as _re_srt
+                _txt_srt = _srt_p.read_text(encoding="utf-8", errors="replace")
+                _ts_re = _re_srt.compile(r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})")
+                _cues = []
+                for _m in _ts_re.finditer(_txt_srt):
+                    _t0 = int(_m.group(1))*3600 + int(_m.group(2))*60 + int(_m.group(3)) + int(_m.group(4))/1000.0
+                    _t1 = int(_m.group(5))*3600 + int(_m.group(6))*60 + int(_m.group(7)) + int(_m.group(8))/1000.0
+                    _cues.append((_t0, _t1))
+                if _cues:
+                    _best_idx = 0
+                    _best_dist = float("inf")
+                    for _ci, (_t0, _t1) in enumerate(_cues):
+                        if _t0 <= _sec_target <= _t1:
+                            _best_idx = _ci
+                            _best_dist = 0.0
+                            break
+                        _d = min(abs(_sec_target - _t0), abs(_sec_target - _t1))
+                        if _d < _best_dist:
+                            _best_dist = _d
+                            _best_idx = _ci
+                    _rep = _best_idx
+            except Exception:
+                pass
+
     cmd = [str(video), "--номер", str(int(_rep or 0))]
     if args.get("стрелки") is False or args.get("без_стрелок"):
         cmd.append("--без_стрелок")
@@ -683,20 +727,57 @@ def watch_video(args):
 
     result = _run_cli(cmd)
 
-    # Если картинка ушла в буфер — в ответ только короткая строка,
-    # без технического дампа CLI.
-    if isinstance(result, str) and result.lstrip().startswith("[BUF]"):
-        return "[BUF] Картинка в буфере обмена"
+    # Если индекс реплики вышел за верхнюю границу 0..M (например при автовыборе по секунде),
+    # автоматически берём ближайшую граничную реплику M и повторяем вызов.
+    if isinstance(result, str) and "вне 0.." in result:
+        import re as _re_rng
+        _m_rng = _re_rng.search(r"вне\s+0\.\.(\d+)", result)
+        if _m_rng:
+            _max_rep = int(_m_rng.group(1))
+            _clamped = max(0, min(int(_rep or 0), _max_rep))
+            if _clamped != int(_rep or 0):
+                cmd_retry = [str(video), "--номер", str(_clamped)]
+                if args.get("стрелки") is False or args.get("без_стрелок"):
+                    cmd_retry.append("--без_стрелок")
+                if args.get("высота"):
+                    cmd_retry += ["--высота", str(int(args["высота"]))]
+                result = _run_cli(cmd_retry)
 
     # Если субтитров нет — watchtogether_cli не умеет --без-субтитра.
     # Делегируем в frame_with_subtitle (videohear_cli, у него есть флаг).
     _low = (result or "").lower()
     if "субтитр" in _low and ("не найден" in _low or "not found" in _low):
-        # Без субтитров нет реплик, поэтому берём кадр из середины видео,
-        # чтобы не попасть на чёрный экран в начале.
-        _dur, _fps = _probe_video_duration(str(video))
-        _sec = (_dur / 2.0) if _dur else 5.0
-        return frame_with_subtitle({"путь": str(video), "секунда": _sec, "субтитр": False})
+        if _sec_target is not None:
+            _sec = _sec_target
+        else:
+            _dur, _fps = _probe_video_duration(str(video))
+            _sec = (_dur / 2.0) if _dur else 5.0
+        fb_args = {"путь": str(video), "секунда": _sec, "субтитр": False, "в_контекст": _tc}
+        if save_arg:
+            fb_args["сохранить"] = save_arg
+        return frame_with_subtitle(fb_args)
+
+    if isinstance(result, str) and result.lstrip().startswith("[BUF]"):
+        if save_arg:
+            try:
+                from PIL import ImageGrab
+                im = ImageGrab.grabclipboard()
+                if im is not None:
+                    out_p = Path(str(save_arg))
+                    out_p.parent.mkdir(parents=True, exist_ok=True)
+                    im.save(str(out_p), format="PNG")
+            except Exception as _se:
+                return f"❌ смотреть_видео: не удалось сохранить PNG в {save_arg}: {_se}"
+        if _tc is False:
+            try:
+                import ctypes as _ct_cb
+                if _ct_cb.windll.user32.OpenClipboard(None):
+                    _ct_cb.windll.user32.EmptyClipboard()
+                    _ct_cb.windll.user32.CloseClipboard()
+            except Exception:
+                pass
+            return f"PNG: {save_arg}"
+        return "[BUF] Картинка в буфере обмена"
 
     return result
 
@@ -1119,7 +1200,7 @@ def subs_to_text(args):
 
 @register(["кадр+субтитр", "кадр"])
 def frame_with_subtitle(args):
-    """Простой кадр видео на указанной секунде + субтитр -> буфер обмена.
+    """Простой кадр видео на указанной секунде + субтитр.
     Параметры:
       путь / видео — файл видео (обязательно)
       секунда / время — момент в секундах (по умолчанию 0.0)
@@ -1180,8 +1261,7 @@ def frame_with_subtitle(args):
 
 @register("слушать_видео")
 def listen_video(args):
-    """Полный layout плеера (спектрограмма + линия нот + подписи + видео-кадр)
-    на указанной секунде.
+    """Спектрограмма + линия нот + подписи + слитскан на указанной секунде.
     Параметры:
       путь / видео — файл видео (обязательно)
       секунда / время — момент в секундах (по умолчанию 0.0)
@@ -1298,32 +1378,112 @@ def play_video(args):
     return _VIDEO_COMMANDS_HINT
 
 
+def _default_user_videos_dir():
+    """Системная папка «Видео» (Videos) текущего пользователя без хардкода."""
+    import os
+    from pathlib import Path
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", wintypes.DWORD),
+                    ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD),
+                    ("Data4", wintypes.BYTE * 8),
+                ]
+
+            fid = _GUID(
+                0x18989B1D, 0x99B5, 0x455B,
+                (wintypes.BYTE * 8)(0x84, 0x1C, 0xAB, 0x7C, 0x74, 0xE4, 0xDD, 0xFC),
+            )
+            p_path = ctypes.c_wchar_p()
+            hr = ctypes.windll.shell32.SHGetKnownFolderPath(
+                ctypes.byref(fid), 0, None, ctypes.byref(p_path)
+            )
+            if hr == 0 and p_path.value:
+                res = Path(p_path.value)
+                ctypes.windll.ole32.CoTaskMemFree(p_path)
+                return res
+        except Exception:
+            pass
+    return Path.home() / "Videos"
+
+
 @register(["каталог_видео", "видео_список"])
 def video_catalog(args):
     """Список видеофайлов с полными путями.
-    Параметры: путь (по умолч. D:\\Загрузки), рекурсивно (по умолч. true).
+
+    Параметры:
+      путь       — папка для поиска (по умолч. paths.videos_dir из config.json
+                   или пользовательская папка Videos; если пусто — спросит и сохранит в конфиг)
+      рекурсивно — искать во вложенных папках (по умолч. true)
     """
-    from pathlib import Path
+    import _config
 
-    root = Path(args.get("путь") or r"D:\\Загрузки")
-    if not root.exists():
-        return f"❌ Папка не найдена: {root}"
+    if isinstance(args, str):
+        args = {"путь": args} if args.strip() else {}
+    elif not isinstance(args, dict):
+        args = {}
 
-    exts = {".mp4",".mkv",".avi",".mov",".webm",".flv",
-            ".wmv",".m4v",".mpg",".mpeg",".3gp"}
+    exts = {
+        ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv",
+        ".wmv", ".m4v", ".mpg", ".mpeg", ".3gp",
+    }
     recurse = args.get("рекурсивно", True)
 
-    files = root.rglob("*") if recurse else root.glob("*")
-    found = []
-    for f in files:
-        try:
-            if f.is_file() and f.suffix.lower() in exts:
-                found.append((f.stat().st_size, str(f)))
-        except Exception:
-            continue
+    def _scan_videos(folder):
+        if not folder or not folder.is_dir():
+            return []
+        files = folder.rglob("*") if recurse else folder.glob("*")
+        res = []
+        for f in files:
+            try:
+                if f.is_file() and f.suffix.lower() in exts:
+                    res.append((f.stat().st_size, str(f)))
+            except Exception:
+                continue
+        return res
 
-    if not found:
-        return f"📭 В {root} нет видеофайлов."
+    explicit_raw = (args.get("путь") or args.get("папка") or "").strip()
+    if explicit_raw:
+        root = _config.resolve_path(explicit_raw)
+        if not root.exists():
+            return f"❌ Папка не найдена: {root}"
+        found = _scan_videos(root)
+        if not found:
+            return f"📭 В {root} нет видеофайлов."
+    else:
+        root = None
+        found = []
+        cfg_dir = _config._opt_path("videos_dir")
+        if str(cfg_dir) not in ("", ".") and cfg_dir.is_dir():
+            root = cfg_dir
+            found = _scan_videos(root)
+        if not found:
+            user_vid = _default_user_videos_dir()
+            if user_vid.is_dir() and user_vid != cfg_dir:
+                root = user_vid
+                found = _scan_videos(root)
+        if not found:
+            asked = _config.ensure_path(
+                "videos_dir",
+                prompt="🎬 Видеофайлы в папке Videos не найдены. Введи путь к папке с видео (сохранится в config.json, Enter — пропустить): ",
+                kind="dir",
+                force_ask=True,
+            )
+            if not asked:
+                checked = root or _default_user_videos_dir()
+                return (
+                    f"📭 В {checked} нет видеофайлов, а путь к папке видео не задан.\n"
+                    f"💡 Укажи путь: {{\"каталог_видео\": {{\"путь\": \"D:/Videos\"}}}} или через {{\"настроить\": {{}}}}"
+                )
+            root = asked
+            found = _scan_videos(root)
+            if not found:
+                return f"📭 В {root} нет видеофайлов."
 
     found.sort(key=lambda x: -x[0])
     lines = [f"🎬 {root} — {len(found)} видео:"]

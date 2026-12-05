@@ -114,6 +114,16 @@ def _fix_bad_escapes(text: str) -> str:
             # проверяем следующий символ
             nxt = text[i + 1] if i + 1 < n else ""
             if nxt in _VALID_ESCAPES:
+                if nxt == "u":
+                    _hex4 = text[i + 2:i + 6]
+                    if len(_hex4) == 4 and all(c in "0123456789abcdefABCDEF" for c in _hex4):
+                        out.append(ch)
+                        out.append(nxt)
+                        i += 2
+                        continue
+                    out.append("\\\\")
+                    i += 1
+                    continue
                 # валидный escape — оставляем как есть
                 out.append(ch)
                 if nxt:
@@ -202,6 +212,7 @@ _PARAM_ALIAS_PAIRS = [
     ("новый_текст", "заменить"),
     ("папка", "путь"),
     ("искать", "ключевые_слова"),
+    ("поиск", "ключевые_слова"),
     ("строка", "содержание"),
 ]
 
@@ -229,8 +240,8 @@ _PATH_COMMANDS = {
     "посмотреть_картинку", "показать_картинку",
     "рендер", "отрендерить", "svg_в_буфер", "рендер_svg",
     "удалить_файл", "удалить_папку", "удалить_путь",
-    "список_файлов", "осмотреть",
-    "заменить_текст", "добавить", "переписать",
+    "список_файлов", "список_папки", "содержимое_папки", "осмотреть", "поиск_текста", "найти_текст",
+    "заменить_текст", "добавить", "записать", "переписать",
 }
 
 
@@ -304,7 +315,12 @@ def _extract_params_ast(fn):
         mod = _sys_ast.modules.get(fn.__module__)
         if mod is None:
             return []
-        mod_src = _ins.getsource(mod)
+        _mfile = getattr(mod, "__file__", "")
+        if _mfile and _mfile.endswith(".py"):
+            with open(_mfile, "r", encoding="utf-8", errors="replace") as _mf:
+                mod_src = _mf.read()
+        else:
+            mod_src = _ins.getsource(mod)
         mod_tree = _ast.parse(mod_src)
     except Exception:
         return []
@@ -404,7 +420,6 @@ def _doc_for(action, error_text=""):
         lines = doc.split("\n") if doc else []
         while lines and not lines[0].strip():
             lines.pop(0)
-        lines = lines[:30]
 
         # убираем бесполезный заголовок «Команда "X".»
         lines = [ln for ln in lines
@@ -418,6 +433,20 @@ def _doc_for(action, error_text=""):
             r'\{\s*"' + re.escape(action) + r'"\s*:\s*(\{\s*\}|null)\s*\}'
         )
         lines = [ln for ln in lines if not _act_re.search(ln)]
+
+        # склеиваем висячие переносы продолжений параметров (отступ >= 8 пробелов без нового «—»)
+        _merged_lines = []
+        for _ln in lines:
+            _s_ln = _ln.strip()
+            _indent = len(_ln) - len(_ln.lstrip(" "))
+            if (_merged_lines and _s_ln and _indent >= 8
+                    and (" — " in _merged_lines[-1] or " - " in _merged_lines[-1])
+                    and " — " not in _s_ln
+                    and not _s_ln.startswith(("•", "-", "*", "{", "Пример"))):
+                _merged_lines[-1] = _merged_lines[-1].rstrip() + " " + _s_ln
+            else:
+                _merged_lines.append(_ln)
+        lines = _merged_lines[:30]
 
         while lines and not lines[-1].strip():
             lines.pop()
@@ -709,8 +738,79 @@ def _brace_balance(text):
     return stack, in_str
 
 
+
+_PY_FENCE_RE = re.compile(r"^```(?:python|py)?\s*\r?\n(.*?)\r?\n```\s*" + chr(36), re.DOTALL | re.IGNORECASE)
+_PY_CONSTRUCT_NODES = None
+
+def _is_bare_python_code(text: str) -> bool:
+    global _PY_CONSTRUCT_NODES
+    if not isinstance(text, str):
+        return False
+    s = text.strip()
+    if not s or s.startswith(("{", "[")):
+        return False
+    if "\n" not in s and not any(ch in s for ch in (" ", "\t", "(", "=", ":", ";", "#")):
+        return False
+
+    import ast as _ast
+    if _PY_CONSTRUCT_NODES is None:
+        _PY_CONSTRUCT_NODES = (
+            _ast.Import, _ast.ImportFrom,
+            _ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef,
+            _ast.Assign, _ast.AnnAssign, _ast.AugAssign,
+            _ast.For, _ast.AsyncFor, _ast.While,
+            _ast.If, _ast.With, _ast.AsyncWith,
+            _ast.Try, _ast.Raise, _ast.Assert,
+            _ast.Return, _ast.Yield, _ast.YieldFrom,
+            _ast.Delete, _ast.Global, _ast.Nonlocal,
+            _ast.Call,
+            _ast.ListComp, _ast.SetComp, _ast.DictComp, _ast.GeneratorExp,
+            _ast.Lambda, _ast.JoinedStr,
+        )
+
+    try:
+        tree = _ast.parse(s, mode="exec")
+    except SyntaxError:
+        return False
+
+    if not tree.body:
+        return False
+
+    if not any(isinstance(node, _PY_CONSTRUCT_NODES) for node in _ast.walk(tree)):
+        return False
+
+    if len(tree.body) == 1 and isinstance(tree.body[0], _ast.Expr):
+        val = tree.body[0].value
+        if isinstance(val, (_ast.Name, _ast.Constant, _ast.Tuple, _ast.Set, _ast.Dict, _ast.List)):
+            return False
+
+    return True
+
+
+def _extract_bare_python(raw_part: str):
+    if not isinstance(raw_part, str):
+        return None
+    s = raw_part.strip()
+    if s.endswith("```"):
+        s = s[:-3].rstrip()
+    if s.startswith("```"):
+        _nl = s.find("\n")
+        if _nl != -1:
+            s = s[_nl + 1:].strip()
+    if not s:
+        return None
+    m = _PY_FENCE_RE.match(s)
+    if m and _is_bare_python_code(m.group(1)):
+        return {"питон": {"скрипт": m.group(1)}}
+    if _is_bare_python_code(s):
+        return {"питон": {"скрипт": s}}
+    return None
+
 def _parse_part(part):
     """Разбирает одну часть ввода. Возвращает (cmd, err)."""
+    _py_cmd = _extract_bare_python(part)
+    if _py_cmd is not None:
+        return _py_cmd, None
     part_normalized = normalize_input(part)
     cleaned = ""
     _parse_text = ""  # текст, который последним ушёл в safe_json_parse
@@ -839,6 +939,28 @@ def _parse_part(part):
                     return _cmd_trim, None
             except json.JSONDecodeError:
                 pass
+        # --- Автотрим текстового хвоста после валидного JSON (Extra data) ---
+        if (_err_msg.startswith("Extra data")
+                and isinstance(error_pos, int)
+                and 0 < error_pos < _n
+                and _src[error_pos] != "}"):
+            _trimmed_tail = _src[:error_pos].rstrip()
+            if _trimmed_tail.endswith(("}", "]")):
+                try:
+                    _cmd_tail = safe_json_parse(_trimmed_tail)
+                    from _actions import HANDLERS as _H_tail
+                    _names_tail = (_extract_actions(_cmd_tail)
+                                   if _cmd_tail is not None else [])
+                    if _names_tail and all(
+                        _nm in _H_tail or _nm in ("параллельно", "actions", "commands")
+                        for _nm in _names_tail if _nm
+                    ):
+                        _LAST_PARSE_WARNINGS.append(
+                            "⚠️ Отрезал текстовый хвост после JSON (Extra data)."
+                        )
+                        return _cmd_tail, None
+                except Exception:
+                    pass
         # Автопочин незакрытого inline-heredoc: если в тексте остался
         # незакрытый <<< (например, забыли >>> перед финальными }}),
         # пробуем подставить недостающие >>> перед хвостовыми } / ].
@@ -861,6 +983,10 @@ def _parse_part(part):
                 _m_tail = re.search(r'([\s\}\]]*)$', part_normalized)
                 _tail_str = _m_tail.group(1) if _m_tail else ""
                 _head_str = part_normalized[:len(part_normalized) - len(_tail_str)]
+                _last_open = _head_str.rfind(_OPEN_HD)
+                _unclosed_body = _head_str[_last_open + 3:] if _last_open >= 0 else _head_str
+                if "|||" in _unclosed_body or re.search(r'\}\}[ \t]*\r?\n\s*\S', _unclosed_body):
+                    return None, "❌ Незакрытый inline-heredoc (внутрь попал посторонний текст или '|||' — проверь парные маркеры)."
                 _need_nl = "" if (not _head_str or _head_str.endswith(("\n", "\r"))) else "\n"
                 _repaired_hd = _head_str + _need_nl + (_CLOSE_HD * _hd_depth) + _tail_str
                 try:
@@ -879,9 +1005,9 @@ def _parse_part(part):
                     except json.JSONDecodeError:
                         cmd = safe_json_parse(_hd_cleaned)
                     _LAST_PARSE_WARNINGS.append(
-                        "⚠️ Незакрытый inline-heredoc — автопочин добавил "
-                        + (_CLOSE_HD * _hd_depth)
-                        + " перед закрывающими скобками."
+                        "⚠️ ВНИМАНИЕ: незакрытый inline-heredoc — входной текст оборвался до закрывающего маркера! "
+                        "Автопочин добавил " + (_CLOSE_HD * _hd_depth) + " перед закрывающими скобками, "
+                        "но записана могла быть ТОЛЬКО ЧАСТЬ данных — проверь конец файла и допиши остаток через «добавить»!"
                     )
                     return cmd, None
                 except Exception:
@@ -957,11 +1083,14 @@ def _parse_part(part):
 
             _python_hint = ""
             _py_m = re.match(
-                r'^\s*(python(?:3(?:\.\d+)?)?|py|pyw|python\.exe|py\.exe)\s+(\S+)',
+                r'^\s*(python(?:3(?:\.\d+)?)?|py|pyw|python\.exe|py\.exe)\s+("[^"]+"|\'[^\']+\'|\S+)',
                 part, re.IGNORECASE,
             )
             if _py_m:
-                _script = _py_m.group(2)
+                _script = _py_m.group(2).strip()
+                if (len(_script) >= 2 and _script[0] == _script[-1]
+                        and _script[0] in ('"', "'")):
+                    _script = _script[1:-1]
                 _rest = part[_py_m.end():].strip()
                 _args_list = []
                 if _rest:
@@ -976,8 +1105,22 @@ def _parse_part(part):
                     if (len(_a) >= 2 and _a[0] == _a[-1]
                             and _a[0] in ('"', "'")):
                         _a = _a[1:-1]
+                    elif "=" in _a:
+                        _k, _v = _a.split("=", 1)
+                        if (len(_v) >= 2 and _v[0] == _v[-1]
+                                and _v[0] in ('"', "'")):
+                            _a = _k + "=" + _v[1:-1]
                     _clean.append(_a)
                 _args_list = _clean
+                if _script and not _script.startswith("-"):
+                    _py_payload = {"скрипт": _script}
+                    if _args_list:
+                        _py_payload["аргументы"] = _args_list
+                    _LAST_PARSE_WARNINGS.append(
+                        f"🐍 Автоконвертация shell-запуска в «питон»: {_script}"
+                        + (f" ({' '.join(_args_list)})" if _args_list else "")
+                    )
+                    return {"питон": _py_payload}, None
                 _example = '{"питон": {"скрипт": "' + _script + '"'
                 if _args_list:
                     _quoted = []
@@ -1158,11 +1301,11 @@ def build_welcome_banner():
         "значение\n"
         ">>>}}\n"
         "```\n"
-        "Внутри <<<...>>> не оставляй 3 пустые строки подряд.\n"
+        "Внутри <<<...>>> не оставляй пустых строк подряд (максимум по одной).\n"
         "[произвольный текст]\n\n"
-        "Несколько команд:\n"
+        "Несколько команд — строго в ОДНОМ блоке text:\n"
         "  • последовательно — ||| вплотную к } предыдущей команды: {\"а\": {}}|||{\"б\": {}}\n"
-        '  • одновременно — команда {"параллельно": [{"а": {}}, {"б": {}}]} (не для зависимых шагов)\n'
+        '  • одновременно — обёртка {"параллельно": [{"а": {}}, {"б": {}}]} (не для зависимых шагов)\n'
         'С чего начать: {"поиск_команд": "файлы"} · {"справка": "имя_команды"}\n'
         'Память (чат может сброситься): {"запомнить": "важный факт"} · {"вспомнить": ""}'
     )
@@ -1240,7 +1383,6 @@ SOLO_COMMANDS = {
 # Команды, которые НЕ принимают в_контекст:false — результат только в контекст.
 # Для них подсказка не должна советовать в_контекст:false.
 NO_CTX_FALSE = {
-    "смотреть_видео", "посмотреть_движение",
     # read-into-context: единственный эффект — отдать файл агенту.
     # в_контекст:false делает команду бессмысленной (clipboard-эффект
     # только маскирует ошибку вызова).
@@ -1252,6 +1394,7 @@ NO_CTX_FALSE = {
 # Тогда результат уходит на диск, буфер не трогаем.
 NO_CTX_FALSE_NEEDS_SAVE = {
     "слушать_видео", "кадр+субтитр", "кадр",
+    "смотреть_видео", "посмотреть_движение",
 }
 
 
@@ -1283,6 +1426,40 @@ _READ_FULL_SOLO = {
     "посмотреть_файл", "посмотреть_картинку", "показать_картинку",
     "рендер", "отрендерить", "svg_в_буфер", "рендер_svg",
 }
+
+# Команды рендера медиа в картинку: при запуске группой (>=2) в ||| или
+# параллельно сохраняют результат во временные PNG с "в_контекст": false,
+# после чего все PNG кладутся в буфер одним CF_HDROP (Ctrl+C на файлах).
+_RENDER_TO_FILES_SOLO = {
+    "слушать_видео", "кадр+субтитр", "кадр",
+    "слушать_аудио", "слушать_звук", "аудио",
+    "смотреть_видео", "посмотреть_движение",
+}
+
+
+def _is_explicit_no_ctx(params):
+    if not isinstance(params, dict):
+        return False
+    for _k in ("в_контекст", "в_буфер"):
+        if _k in params:
+            _v = params[_k]
+            if isinstance(_v, str):
+                return _v.strip().lower() in ("0", "false", "нет", "off", "no", "")
+            return _v is False
+    return False
+
+
+def _is_all_render_media_batch(solo_positions):
+    """True, если ВСЕ SOLO внутри параллельно — рендер медиа без в_контекст:false."""
+    _par = [(n, p) for pos, n, inside, p in solo_positions if inside]
+    if len(_par) < 2:
+        return False
+    for n, p in _par:
+        if n not in _RENDER_TO_FILES_SOLO or not isinstance(p, dict):
+            return False
+        if _is_explicit_no_ctx(p):
+            return False
+    return True
 
 
 def _is_all_read_full_batch(solo_positions):
@@ -1458,6 +1635,7 @@ def _process_command_input_inner(input_str: str, pre_notes=None) -> None:
 
     # --- авто-перезагрузка _actions/*.py при изменениях ---
     _self_before = process_command_input
+    pre_notes = list(pre_notes) if pre_notes else []
     try:
         from _actions import reload_if_changed
         _r = reload_if_changed()
@@ -1466,10 +1644,12 @@ def _process_command_input_inner(input_str: str, pre_notes=None) -> None:
                 print(color_red("⚠️ Ошибки синтаксиса, перезагрузка пропущена:"))
                 for _e in _r["errors"]:
                     print(color_red(f"   {_e}"))
+                    pre_notes.append(f"⚠️ Hot-reload пропущен: {_e}")
             else:
                 print(color_yellow(f"♻️ Обновлены команды: {', '.join(_r['changed'])}"))
                 for _e in _r.get("errors", []):
                     print(color_red(f"   ⚠️ {_e}"))
+                    pre_notes.append(f"⚠️ {_e}")
     except Exception as _e:
         print(f"[RELOAD] {_e}")
 
@@ -1519,11 +1699,14 @@ def _process_command_input_inner(input_str: str, pre_notes=None) -> None:
                     f"склеил и выполнил последовательно. В следующий раз ставь ||| вплотную к }} или используй {{\"параллельно\": [...]}}."
                 ]
 
-    parts = split_preserving_quotes(input_str)
-
     # === Фаза 1: разбор (без выполнения) ===
-    parsed = []
-    for idx, part in enumerate(parts, 1):
+    _whole_py = _extract_bare_python(input_str)
+    if _whole_py is not None:
+        parsed = [(1, input_str.strip(), _whole_py, None)]
+    else:
+        parts = split_preserving_quotes(input_str)
+        parsed = []
+    for idx, part in ([] if _whole_py is not None else enumerate(parts, 1)):
         part = part.strip()
         if not part:
             continue
@@ -1666,6 +1849,79 @@ def _process_command_input_inner(input_str: str, pre_notes=None) -> None:
     if _read_full_all and _read_full_paths and _read_full_name:
         parsed = [(0, "", {_read_full_name: {"путь": _read_full_paths}}, None)]
 
+    # === Склейка рендер-медиа и файлового батча ===
+    # Рендерим каждую картинку в отдельный PNG с "в_контекст": false,
+    # добавляем пути из файловых команд (посмотреть_файл / прочитать_полностью),
+    # затем кладём все файлы в буфер одним CF_HDROP через прочитать_полностью.
+    _FILE_PATH_SOLO = {
+        "прочитать_полностью", "читать_полностью", "открыть", "показать_файл",
+        "посмотреть_файл", "посмотреть_картинку", "показать_картинку",
+    }
+    _render_batch_all = len(parsed) >= 2
+    _render_batch_items = []
+    if _render_batch_all:
+        for _idx, _part, _cmd, _err in parsed:
+            if _err or not isinstance(_cmd, dict):
+                _render_batch_all = False
+                break
+            _keys = [k for k in _cmd.keys() if isinstance(k, str)]
+            if len(_keys) != 1:
+                _render_batch_all = False
+                break
+            _k0 = _keys[0]
+            _p = _cmd[_k0]
+            if not isinstance(_p, dict) or _is_explicit_no_ctx(_p):
+                _render_batch_all = False
+                break
+            if _k0 in _RENDER_TO_FILES_SOLO:
+                _render_batch_items.append(("render", _k0, dict(_p)))
+            elif _k0 in _FILE_PATH_SOLO:
+                _pv = _p.get("путь") or _p.get("файл") or ""
+                _paths_extracted = []
+                if isinstance(_pv, list):
+                    _paths_extracted = [str(x).strip() for x in _pv if str(x).strip()]
+                elif isinstance(_pv, str) and _pv.strip():
+                    _paths_extracted = [_pv.strip()]
+                if not _paths_extracted:
+                    _render_batch_all = False
+                    break
+                _render_batch_items.append(("file", _k0, _paths_extracted))
+            else:
+                _render_batch_all = False
+                break
+    _skip_solo_for_render_batch = False
+    if _render_batch_all and len(_render_batch_items) >= 2:
+        _skip_solo_for_render_batch = True
+        import time as _t_rb
+        from pathlib import Path as _P_rb
+        from _config import MY_DIR as _MY_DIR_rb
+        _rb_dir = _P_rb(_MY_DIR_rb) / "tmp_media_batch"
+        _rb_dir.mkdir(parents=True, exist_ok=True)
+        _now_rb = _t_rb.time()
+        for _old in _rb_dir.glob("*.png"):
+            try:
+                if _now_rb - _old.stat().st_mtime > 86400:
+                    _old.unlink()
+            except Exception:
+                pass
+        _ts_rb = _t_rb.strftime("%Y%m%d_%H%M%S")
+        _new_parsed = []
+        _batch_paths = []
+        for _bi, (_bkind, _bname, _bdata) in enumerate(_render_batch_items, 1):
+            if _bkind == "render":
+                _bparams = _bdata
+                _sp = _bparams.get("сохранить")
+                if not (isinstance(_sp, str) and _sp.strip()):
+                    _sp = str(_rb_dir / f"{_bname}_{_ts_rb}_{_bi}.png")
+                _bparams["сохранить"] = _sp
+                _bparams["в_контекст"] = False
+                _batch_paths.append(_sp)
+                _new_parsed.append((len(_new_parsed), "", {_bname: _bparams}, None))
+            else:
+                _batch_paths.extend(_bdata)
+        _new_parsed.append((len(_new_parsed), "", {"прочитать_полностью": {"путь": _batch_paths}}, None))
+        parsed = _new_parsed
+
     # === Проверка: SOLO-команды ===
     total_actions, solo_positions = _collect_all_actions(parsed)
 
@@ -1680,92 +1936,104 @@ def _process_command_input_inner(input_str: str, pre_notes=None) -> None:
 
     # SOLO в ||| запрещён при total>1. Раньше разрешалось "последней",
     # но результат всё равно затирает всё, что было до неё.
-    bad_pipe = [name for pos, name, inside, _p in solo_positions
-                if (not inside) and total_actions > 1]
+    bad_pipe = ([] if _skip_solo_for_render_batch else
+                [name for pos, name, inside, _p in solo_positions
+                 if (not inside) and total_actions > 1])
     # SOLO внутри параллельно: порядок не гарантирован, нужен в_контекст:false.
     bad_par = [name for pos, name, inside, _p in solo_positions if inside]
     # Исключение: если ВСЕ SOLO внутри параллельно — read_full с непустым
     # путём, они не борются за контекст. system_parallel сольёт их в один
     # Set-Clipboard -Path @(...) — как Ctrl+C на нескольких файлах.
-    if (bad_par and _is_all_read_full_batch(solo_positions)
+    if (bad_par and (_is_all_read_full_batch(solo_positions) or _is_all_render_media_batch(solo_positions))
             and not _parallel_has_non_solo(parsed)):
         bad_par = []
 
+    _solo_tail_note = None
     if bad_pipe or bad_par:
-        _parts = []
-        if bad_pipe:
-            _need_save = [n for n in bad_pipe if n in NO_CTX_FALSE_NEEDS_SAVE]
-            _hard = [n for n in bad_pipe if n in NO_CTX_FALSE]
-            if _need_save and not _hard:
-                _parts.append("⛔ SOLO в ||| только с \"сохранить\": "
-                              + ", ".join(_dedup_labels(_need_save))
-                              + ".\n"
-                              + "   Без сохранения результат идёт в контекст "
-                              + "и затирает всё до себя.\n"
-                              + "   Выполни отдельным запросом.")
-                _no_false = True
-                _hard_only = True
-            else:
-                _hard_only = False
-            _no_false = _hard_only if _hard_only else all(_n in NO_CTX_FALSE for _n in bad_pipe)
-            if _no_false and not _hard_only:
-                _parts.append(", ".join(_dedup_labels(bad_pipe))
-                              + " нельзя смешивать с другими командами\n"
-                              + "   Результат идёт только в контекст — "
-                              + "если их несколько, они затрут друг друга.\n"
-                              + "   Выполни отдельным запросом.")
-            elif not _hard_only:
-                _parts.append(", ".join(_dedup_labels(bad_pipe))
-                              + " нельзя смешивать с другими командами\n"
-                              + "   Они переписывают контекст — если их "
-                              + "несколько, они затрут друг друга.\n"
-                              + "   Выполни отдельным запросом или добавь "
-                              + "\"в_контекст\": false "
-                              + "(тогда SOLO перестаёт переписывать контекст).")
-        if bad_par:
-            _no_false = all(_n in NO_CTX_FALSE for _n in bad_par)
-            if _no_false:
-                _parts.append("⛔ Нельзя смешивать в одном параллельно обычные "
-                              + "команды и read_full: "
-                              + ", ".join(_dedup_labels(bad_par))
-                              + ".\n"
-                              + "   read_full пишет только в буфер, обычные — "
-                              + "в контекст; агент получит [BUF] вместо файла.\n"
-                              + "   Раздели на два вызова:\n"
-                              + "   1) параллельно без read_full — обычные команды;\n"
-                              + "   2) отдельный параллельно ТОЛЬКО с read_full — "
-                              + "это разрешено.\n"
-                              + "   Либо одиночный вызов read_full.")
-            else:
-                _parts.append("⛔ Внутри параллельно только с \"в_контекст\": false: "
-                              + ", ".join(_dedup_labels(bad_par))
-                              + ".\n"
-                              + "   Порядок выполнения не гарантирован — результат "
-                              + "может быть перезаписан.\n"
-                              + "   Добавь \"в_контекст\": false каждой такой команде.")
-        msg = "Всего команд: " + str(total_actions) + "\n" + "\n".join(_parts)
-        if bad_pipe and not bad_par:
-            _filtered = []
-            for _entry in parsed:
-                _e_cmd = _entry[2]
-                if not _entry[3] and isinstance(_e_cmd, dict):
-                    _e_acts = _extract_actions(_e_cmd)
-                    if any(_a in SOLO_COMMANDS for _a in _e_acts):
-                        continue
+        def _is_unsafe_solo_item(item):
+            for _nm, _pr, _ in _iter_solo_checks(item, False):
+                if _nm in SOLO_COMMANDS and not _params_are_safe(_pr, _nm):
+                    return True
+            return False
+
+        _filtered = []
+        _skipped_solo_names = []
+        _skipped_solo_jsons = []
+        for _entry in parsed:
+            _e_idx, _e_part, _e_cmd, _e_err = _entry
+            if _e_err or not isinstance(_e_cmd, dict):
                 _filtered.append(_entry)
-            if _filtered:
-                _warn_txt = "⚠️ Пропущены SOLO-команды в цепочке:\n" + "\n".join(_parts)
-                _LAST_PARSE_WARNINGS.append(_warn_txt)
-                parsed = _filtered
-            else:
-                print(color_red("\n" + msg))
+                continue
+            if isinstance(_e_cmd.get("параллельно"), list) and bad_par:
+                _par_tasks = _e_cmd["параллельно"]
+                _safe_tasks = []
+                for _t in _par_tasks:
+                    if _is_unsafe_solo_item(_t):
+                        for _nm, _pr, _ in _iter_solo_checks(_t, True):
+                            if _nm in SOLO_COMMANDS:
+                                _skipped_solo_names.append(_nm)
+                        try:
+                            _skipped_solo_jsons.append(json.dumps(_t, ensure_ascii=False))
+                        except Exception:
+                            pass
+                    else:
+                        _safe_tasks.append(_t)
+                if _safe_tasks:
+                    _new_par = dict(_e_cmd)
+                    _new_par["параллельно"] = _safe_tasks
+                    _filtered.append((_e_idx, _e_part, _new_par, None))
+                continue
+            if bad_pipe and _is_unsafe_solo_item(_e_cmd):
+                for _nm, _pr, _ in _iter_solo_checks(_e_cmd, False):
+                    if _nm in SOLO_COMMANDS:
+                        _skipped_solo_names.append(_nm)
                 try:
-                    pyperclip.copy(msg)
-                    print(color_yellow("📋 Скопировано в буфер обмена."))
+                    _skipped_solo_jsons.append(json.dumps(_e_cmd, ensure_ascii=False))
                 except Exception:
                     pass
-                return
+                continue
+            _filtered.append(_entry)
+
+        _BATCHABLE_SOLO = _RENDER_TO_FILES_SOLO | _READ_FULL_SOLO
+        _all_skipped_render = bool(_skipped_solo_names) and all(_n in _RENDER_TO_FILES_SOLO for _n in _skipped_solo_names)
+        _all_skipped_read = bool(_skipped_solo_names) and all(_n in _READ_FULL_SOLO for _n in _skipped_solo_names)
+        _all_pipe_render = bool(bad_pipe) and all(_n in _RENDER_TO_FILES_SOLO for _n in bad_pipe)
+        _all_pipe_read = bool(bad_pipe) and all(_n in _READ_FULL_SOLO for _n in bad_pipe)
+        if _filtered:
+            parsed = _filtered
+            _lbls = ", ".join(_dedup_labels(_skipped_solo_names)) if _skipped_solo_names else "визуальные/медиа"
+            if all(_n in _BATCHABLE_SOLO for _n in _skipped_solo_names) and _skipped_solo_jsons:
+                _bt = chr(96) * 3
+                _solo_tail_note = (
+                    "⏭️ Пропущены визуальные команды (нельзя смешивать с текстовыми в одном пакете, "
+                    "выполни следующим запросом): " + _lbls
+                    + "\n" + _bt + "text\n" + "|||".join(_skipped_solo_jsons) + "\n" + _bt
+                )
+            else:
+                _solo_tail_note = (
+                    "⏭️ Пропущены визуальные команды (нельзя смешивать с текстовыми и разными типами в одном пакете): " + _lbls
+                    + " — запусти отдельно рендер медиа и отдельно открытие файлов (для .srt/.txt используй «читать»)."
+                )
         else:
+            _parts = []
+            if bad_pipe:
+                if _all_pipe_render or _all_pipe_read:
+                    _parts.append(", ".join(_dedup_labels(bad_pipe))
+                        + " — визуальные команды (нельзя смешивать с текстовыми; этот набор можно запустить отдельным пакетом через |||).")
+                elif all(_n in _BATCHABLE_SOLO for _n in bad_pipe):
+                    _r_names = _dedup_labels([_n for _n in bad_pipe if _n in _RENDER_TO_FILES_SOLO])
+                    _f_names = _dedup_labels([_n for _n in bad_pipe if _n in _READ_FULL_SOLO])
+                    _parts.append(
+                        f"Нельзя смешивать рендер медиа ({', '.join(_r_names)}) и открытие файлов ({', '.join(_f_names)}) "
+                        "в одном пакете — запусти их разными запросами (для текстовых .srt/.txt используй «читать»)."
+                    )
+                else:
+                    _parts.append(", ".join(_dedup_labels(bad_pipe))
+                        + " — одиночная визуальная команда (выполняется строго по одной за ход, нельзя объединять с другими командами в один пакет).")
+            if bad_par:
+                _parts.append(", ".join(_dedup_labels(bad_par))
+                    + " внутри параллельно с другими требует \"в_контекст\": false или запуск по одной за ход.")
+            msg = "Всего команд: " + str(total_actions) + "\n" + "\n".join(_parts)
             print(color_red("\n" + msg))
             try:
                 pyperclip.copy(msg)
@@ -1813,9 +2081,22 @@ def _process_command_input_inner(input_str: str, pre_notes=None) -> None:
     # Только для пакета (Y>1), только в консоль — в results/clipboard
     # не попадает. Y = число parsed-записей после склеек (read_full-merge,
     # web_search-merge), то есть столько, сколько ввёл оператор через |||.
+    def _is_step_error(res_list) -> bool:
+        for _r in res_list:
+            _s = str(_r).lstrip()
+            if _s.startswith("❌ Ничего не найдено"):
+                continue
+            if _s.startswith(("❌", "⛔", "Traceback (most recent call last):")) or "Синтаксическая ошибка" in _s[:80]:
+                return True
+        return False
+
     results = []
     _total_cmds = len(parsed)
+    _ok_steps = 0
+    _err_steps = 0
+    _aborted_left = 0
     for _i, (_idx, _part, cmd, err) in enumerate(parsed, 1):
+        _tag = ""
         if _total_cmds > 1:
             if err:
                 _tag = "[ошибка разбора]"
@@ -1824,19 +2105,57 @@ def _process_command_input_inner(input_str: str, pre_notes=None) -> None:
                 _tag = _names[0] if _names else "?"
                 if len(_names) > 1:
                     _tag += " +" + str(len(_names) - 1)
-            print(color_blue(f"{_i}/{_total_cmds} · {_tag}"))
+            print(color_blue(f"{_i}/{_total_cmds} · {_tag} "), end="", flush=True)
         if err:
+            if _total_cmds > 1:
+                print("❌")
+                _err_steps += 1
             results.append(err)
+            if _total_cmds > 1 and _i < _total_cmds:
+                _aborted_left = _total_cmds - _i
+                _abort_msg = f"⛔ Цепочка ||| остановлена на шаге {_i}/{_total_cmds} из-за ошибки (пропущено шагов: {_aborted_left})"
+                print(color_red(_abort_msg))
+                results.append(_abort_msg)
+                break
             continue
+        _keep_going = False
+        if isinstance(cmd, dict):
+            for _v_arg in cmd.values():
+                if isinstance(_v_arg, dict) and _v_arg.get("продолжать_при_ошибке"):
+                    _keep_going = True
+                    break
         if total_actions > 1:
             cmd = _inject_no_clip(cmd)
+        _step_res = []
         if isinstance(cmd, dict):
             actions_list = cmd.get("actions") or cmd.get("commands")
             if actions_list is not None and isinstance(actions_list, list):
                 for sub_cmd in actions_list:
-                    results.extend(_process_single_command(sub_cmd))
-                continue
-        results.extend(_process_single_command(cmd))
+                    _step_res.extend(_process_single_command(sub_cmd))
+            else:
+                _step_res.extend(_process_single_command(cmd))
+        else:
+            _step_res.extend(_process_single_command(cmd))
+        _has_err = _is_step_error(_step_res)
+        if _total_cmds > 1:
+            if _has_err:
+                print("❌")
+                _err_steps += 1
+            else:
+                print("✅")
+                _ok_steps += 1
+        results.extend(_step_res)
+        if _total_cmds > 1 and _has_err and not _keep_going and _i < _total_cmds:
+            _aborted_left = _total_cmds - _i
+            _abort_msg = f"⛔ Цепочка ||| остановлена на шаге {_i}/{_total_cmds} из-за ошибки (пропущено шагов: {_aborted_left})"
+            print(color_red(_abort_msg))
+            results.append(_abort_msg)
+            break
+
+    if _total_cmds > 1:
+        _skip_note = f" · {_aborted_left} ⏭️" if _aborted_left else ""
+        _sum_str = f"Итог цепочки: {_ok_steps}/{_total_cmds} ✅" + (f" · {_err_steps} ❌" if _err_steps else "") + _skip_note
+        print(color_yellow(_sum_str))
 
     results = [r for r in results if r and r.strip()]
 
@@ -1847,6 +2166,8 @@ def _process_command_input_inner(input_str: str, pre_notes=None) -> None:
 
     if _warnings:
         results = list(_warnings) + results
+    if _solo_tail_note:
+        results.append(_solo_tail_note)
 
     has_buf = any(r.lstrip().startswith("[BUF]") for r in results)
     results = [r.replace("[BUF] ", "", 1) if r.lstrip().startswith("[BUF]") else r

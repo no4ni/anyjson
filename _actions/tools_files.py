@@ -277,6 +277,16 @@ def _read_file_bytes(p, encoding=None, scroll=None):
         return f"Ошибка чтения: {e}"
 
 
+def _tail_preview(text: str, max_lines: int = 2, max_chars: int = 120) -> str:
+    lines = [ln.strip() for ln in str(text).splitlines() if ln.strip()]
+    if not lines:
+        return "(пусто)"
+    tail = " | ".join(lines[-max_lines:])
+    if len(tail) > max_chars:
+        tail = "…" + tail[-(max_chars - 1):]
+    return tail
+
+
 def write_file(path, content):
     _guard = _foreign_guard(path)
     if _guard:
@@ -284,9 +294,13 @@ def write_file(path, content):
     p = Path(path)
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
+        txt = str(content)
         with open(p, "w", encoding="utf-8") as f:
-            f.write(content)
-        return f"Файл перезаписан: {path}"
+            f.write(txt)
+        sz = p.stat().st_size
+        n_lines = len(txt.splitlines())
+        tail = _tail_preview(txt)
+        return f"Файл перезаписан: {path} ({sz} Б, {n_lines} строк) · конец: {tail}"
     except Exception as e:
         return f"Ошибка записи файла: {e}"
 
@@ -298,8 +312,9 @@ def append_to_file(path, content, raw_join: bool = False):
     p = Path(path)
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
+        txt = str(content)
         need_nl = False
-        if content and not raw_join and not content.startswith(("\n", "\r")):
+        if txt and not raw_join and not txt.startswith(("\n", "\r")):
             if p.is_file() and p.stat().st_size > 0:
                 with open(p, "rb") as rf:
                     rf.seek(-1, 2)
@@ -308,8 +323,13 @@ def append_to_file(path, content, raw_join: bool = False):
         with open(p, "a", encoding="utf-8") as f:
             if need_nl:
                 f.write("\n")
-            f.write(content)
-        return (f"Содержимое добавлено в конец файла: {path}\n\n"
+            f.write(txt)
+        added_sz = len(txt.encode("utf-8"))
+        total_sz = p.stat().st_size
+        full_txt = p.read_text(encoding="utf-8", errors="replace")
+        n_lines = len(full_txt.splitlines())
+        tail = _tail_preview(full_txt)
+        return (f"Содержимое добавлено в конец файла: {path} (+{added_sz} Б, всего {total_sz} Б, {n_lines} строк) · конец: {tail}\n\n"
                 f"💡 Если ты хотел перезаписать файл целиком, используй команду \"переписать\".")
     except Exception as e:
         return f"Ошибка добавления в файл: {e}"

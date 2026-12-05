@@ -109,15 +109,16 @@ def move(args):
     Если цель — существующая папка, файл кладётся внутрь под тем же именем.
 
     Параметры:
-      откуда — источник (обязательный)
-      куда   — назначение (обязательный)
+      откуда — источник (обязательный), алиасы: из, источник
+      куда   — назначение (обязательный), алиасы: в, назначение
 
     Пример:
       {"переместить": {"откуда": "E:/a.txt", "куда": "E:/backup/"}}
     """
     from _actions.tools_files import move_item
-    src = args.get("откуда", "")
-    dst = args.get("куда", "")
+    args = args or {}
+    src = args.get("откуда") or args.get("из") or args.get("источник") or ""
+    dst = args.get("куда") or args.get("в") or args.get("назначение") or ""
     if not src or not dst:
         return "Укажите 'откуда' и 'куда'"
     return move_item(src, dst)
@@ -333,7 +334,7 @@ def remove_empty_dirs(args):
     return chr(10).join(lines)
 
 
-@register(["копировать", "скопировать", "copy"])
+@register(["копировать", "скопировать", "копировать_файл", "copy"])
 def copy_item(args):
     """Скопировать файл или папку.
 
@@ -363,7 +364,7 @@ def copy_item(args):
     if not dst_arg:
         return "Укажи 'куда'."
 
-    overwrite = args.get("перезаписать", False)
+    overwrite = args.get("перезаписать", args.get("замена", False))
     if isinstance(overwrite, str):
         overwrite = overwrite.strip().lower() not in ("0", "false", "нет", "off", "")
 

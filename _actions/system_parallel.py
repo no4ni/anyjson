@@ -157,6 +157,52 @@ def parallel(args):
         if _all_have_paths and len(_paths) > 1:
             return execute_tool_safe("прочитать_полностью", {"путь": _paths})
 
+    # Слияние рендер-медиа батча: если ВСЕ подзадачи (>=2) — слушать_видео /
+    # кадр / кадр+субтитр / слушать_аудио без явного в_контекст: false,
+    # рендерим их параллельно во временные PNG и кладём все файлы одним CF_HDROP.
+    _RENDER_MEDIA_NAMES = {
+        "слушать_видео", "кадр+субтитр", "кадр",
+        "слушать_аудио", "слушать_звук", "аудио",
+    }
+    def _no_ctx_flag(p):
+        if not isinstance(p, dict):
+            return False
+        for _k in ("в_контекст", "в_буфер"):
+            if _k in p:
+                _v = p[_k]
+                if isinstance(_v, str):
+                    return _v.strip().lower() in ("0", "false", "нет", "off", "no", "")
+                return _v is False
+        return False
+
+    _media_batch_paths = None
+    if (len(normalized) >= 2
+            and all(_a in _RENDER_MEDIA_NAMES and isinstance(_p, dict) and not _no_ctx_flag(_p)
+                    for _a, _p in normalized)):
+        from pathlib import Path as _P_mb
+        _mb_dir = _P_mb(MY_DIR) / "tmp_media_batch"
+        _mb_dir.mkdir(parents=True, exist_ok=True)
+        _now_mb = time.time()
+        for _old in _mb_dir.glob("*.png"):
+            try:
+                if _now_mb - _old.stat().st_mtime > 86400:
+                    _old.unlink()
+            except Exception:
+                pass
+        _ts_mb = datetime.now().strftime("%Y%m%d_%H%M%S")
+        _media_batch_paths = []
+        _new_norm = []
+        for _mi, (_ma, _mp) in enumerate(normalized, 1):
+            _mp2 = dict(_mp)
+            _sp = _mp2.get("сохранить")
+            if not (isinstance(_sp, str) and _sp.strip()):
+                _sp = str(_mb_dir / f"{_ma}_{_ts_mb}_{_mi}.png")
+            _mp2["сохранить"] = _sp
+            _mp2["в_контекст"] = False
+            _media_batch_paths.append(_sp)
+            _new_norm.append((_ma, _mp2))
+        normalized = _new_norm
+
     # Таймаут всей группы. По умолчанию 30 минут.
     # Можно переопределить в самом вызове: {"параллельно": [...], "таймаут": 3600}
     # или через параметр "таймаут" у подзадачи.
@@ -238,17 +284,27 @@ def parallel(args):
                 + "(их не остановить из Python).")
 
     results.sort(key=lambda x: x["index"])
-    max_len = max(500, 2048 // len(results)) if results else 500
+    if _media_batch_paths:
+        _ok_media = [p for p in _media_batch_paths if os.path.isfile(p)]
+        if _ok_media:
+            _clip_msg = execute_tool_safe("прочитать_полностью", {"путь": _ok_media})
+            _errs = [f"#{r['index']} {r['action']}: {r['error'] or r['result']}" for r in results if not os.path.isfile(_media_batch_paths[r['index'] - 1])]
+            if _errs:
+                return _clip_msg + "\n⚠️ Часть кадров не создалась:\n  " + "\n  ".join(_errs)
+            return _clip_msg
+    max_len = max(500, 4096 // len(results)) if results else 500
     lines = []
     for _idx, r in enumerate(results):
         if _idx > 0:
             lines.append("")
-        mark = "✅" if r["error"] is None else "❌"
-        lines.append(f"{mark} Задача {r['index']}: {r['action']}")
         if r["error"]:
-            lines.append(f"   Ошибка: {r['error']}")
+            lines.append(f"{r['index']}. ❌ {r['action']}: {r['error']}")
         else:
-            preview = (r["result"][:max_len] + "...") if len(r["result"]) > max_len else r["result"]
-            lines.append(f"   Результат: {preview}")
+            _no_trunc = r["action"] in ("справка", "помощь", "help")
+            preview = r["result"] if _no_trunc else ((r["result"][:max_len] + "...") if len(r["result"]) > max_len else r["result"])
+            if "\n" in preview:
+                lines.append(f"{r['index']}.\n{preview}")
+            else:
+                lines.append(f"{r['index']}. {preview}")
     return "\n".join(lines)
 

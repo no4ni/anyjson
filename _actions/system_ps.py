@@ -203,7 +203,7 @@ def _unwrap_powershell(command: str):
     return None, True
 
 
-@register(["запуск", "запустить", "терминал", "шелл"])
+@register(["запуск", "запустить", "терминал", "шелл", "выполнить_команду"])
 def run_ps(args):
     """PowerShell с БЕЛЫМ списком.
 
@@ -260,6 +260,75 @@ def run_ps(args):
         command = command.strip()
         if not command:
             return "Пустая команда после снятия обёртки powershell."
+
+    def _delegate_pip_tokens(toks_pip):
+        _sub = (toks_pip[0].lower() if toks_pip else "")
+        _rest = toks_pip[1:]
+        _t_arg = {"таймаут": args["таймаут"]} if "таймаут" in args else {}
+        if _sub == "install":
+            _is_upg = any(x in ("-u", "--upgrade") for x in (x.lower() for x in _rest))
+            _no_deps = any(x.lower() == "--no-deps" for x in _rest)
+            _idx = ""
+            _pkgs = []
+            _i_p = 0
+            while _i_p < len(_rest):
+                _tk = _rest[_i_p]
+                _tkl = _tk.lower()
+                if _tkl in ("-i", "--index-url", "--extra-index-url") and _i_p + 1 < len(_rest):
+                    _idx = _rest[_i_p + 1].strip('"\'')
+                    _i_p += 2
+                    continue
+                if _tkl.startswith(("--index-url=", "--extra-index-url=")):
+                    _idx = _tk.split("=", 1)[1].strip('"\'')
+                    _i_p += 1
+                    continue
+                if _tk.startswith("-"):
+                    _i_p += 1
+                    continue
+                _pkgs.append(_tk.strip('"\''))
+                _i_p += 1
+            if len(_pkgs) == 1:
+                _pkg = _pkgs[0]
+                if _pkg.lower() == "pip" and _is_upg:
+                    from _actions.system_pip import pip_upgrade as _pip_upg
+                    _log_run(command, "DELEGATED", "pip-to-pip_upgrade")
+                    return "ℹ️ Делегировано в «пип_обновить»:\n" + _pip_upg(dict(_t_arg))
+                _pl = {"имя": _pkg, **_t_arg}
+                if _idx:
+                    _pl["индекс"] = _idx
+                if _no_deps:
+                    _pl["без_зависимостей"] = True
+                if _is_upg:
+                    from _actions.system_pip import package_upgrade as _pkg_upg
+                    _log_run(command, "DELEGATED", "pip-to-package_upgrade")
+                    return "ℹ️ Делегировано в «обновить_пакет»:\n" + _pkg_upg(_pl)
+                from _actions.system_pip import pip_install as _pip_inst
+                _log_run(command, "DELEGATED", "pip-to-pip_install")
+                return "ℹ️ Делегировано в «установить_пакет»:\n" + _pip_inst(_pl)
+            _cmd_hint = "обновить_пакет" if _is_upg else "установить_пакет"
+            _ex_pkg = _pkgs[0] if _pkgs else "имя_пакета"
+            return f'⛔ Вызов pip через «запуск» запрещён. Используй команду: {{"{_cmd_hint}": {{"имя": "{_ex_pkg}"}}}}'
+        if _sub in ("list", "freeze", "show"):
+            _q_pkgs = [x.strip('"\'') for x in _rest if not x.startswith("-")]
+            from _actions.system_pip import search_installed_packages as _pip_lst
+            _log_run(command, "DELEGATED", "pip-to-search_installed_packages")
+            _pl = {"запрос": "|".join(_q_pkgs)} if _q_pkgs else {}
+            return "ℹ️ Делегировано в «поиск_установленных_пакетов»:\n" + _pip_lst(_pl)
+        if _sub == "uninstall":
+            return "⛔ Удаление пакетов через pip отключено."
+        return '⛔ Вызов pip через «запуск» запрещён. Используй: {"установить_пакет": {"имя": "..."}} или {"обновить_пакет": {"имя": "..."}}'
+
+    if len(_split_ps_links(command)) == 1:
+        try:
+            import shlex as _shlex_pip
+            _ptoks = _shlex_pip.split(command, posix=False)
+            _phead = (_ptoks[0].rsplit('\\', 1)[-1].rsplit('/', 1)[-1].lower() if _ptoks else "")
+            if re.match(r'^pip\d*(\.exe)?$', _phead):
+                return _delegate_pip_tokens(_ptoks[1:])
+            if re.match(r'^(python\d*|py\d*|питон)(\.exe)?$', _phead) and len(_ptoks) >= 3 and _ptoks[1] == "-m" and _ptoks[2].lower() == "pip":
+                return _delegate_pip_tokens(_ptoks[3:])
+        except Exception:
+            pass
 
     if re.search(r'(^|\s|/|\\)(python\d*|py\d*|питон)(\.exe)?(\s|$)', command, re.IGNORECASE):
         if len(_split_ps_links(command)) == 1:
@@ -508,8 +577,8 @@ def run_ps(args):
                 _cl = command.lower()
                 _hints = []
                 if any(k in _cl for k in ("wscript.shell", "createshortcut", ".lnk")):
-                    _hints.append('ярлык .lnk → {"создать_ярлык": {...}}'
-                                  ' (справка: {"справка": "создать_ярлык"})')
+                    _hints.append('ярлык .lnk → {"куда_ссылается": {...}} (прочитать) или {"создать_ярлык": {...}} (создать)'
+                                  ' (справка: {"справка": "куда_ссылается"})')
                 if any(k in _cl for k in ("net.webclient", "downloadstring",
                                           "downloadfile", "invoke-webrequest")):
                     _hints.append('скачать файл → '
@@ -626,6 +695,10 @@ def run_ps(args):
                 if base.lower() in _CMD_ONLY:
                     head = (f'Команда \"{base}\" недоступна через \"запуск\" (это PowerShell, а не cmd.exe). '
                             f'Попробуй через встроенные команды.')
+                elif base.lower() in ("pip", "pip3", "pip.exe", "pip3.exe"):
+                    head = ('Команда "pip" недоступна через "запуск" (не в белом списке). '
+                            'Для пакетов используй {"установить_пакет": {"имя": "..."}}, '
+                            '{"обновить_пакет": {"имя": "..."}} или {"поиск_установленных_пакетов": {}}.')
                 else:
                     _py_hint = '{"питон": {"скрипт": "demo.py", "аргументы": ["arg1"]}}'
                     head = (f'Команда \"{base}\" недоступна через \"запуск\" (не в белом списке). '

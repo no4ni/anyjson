@@ -10,7 +10,7 @@ import sys
 
 # --- разрешённые «корневые» наши модули ---
 ALLOWED_OUR = {
-    "_config", "_utils", "_executor", "_storage", "_tor", "_ps",
+    "_config", "_utils", "_executor", "_storage", "_tor", "_net", "_ps",
     "_color", "_web", "_validate",
     "cmd_parser", "_command",
     "_actions", "_core", "side",
@@ -34,7 +34,7 @@ ALLOWED_THIRD = {
     # прочее
     "docker", "click", "rich", "colorama", "tabulate",
     "dateutil", "pytz", "regex", "lxml", "html5lib",
-    "svglib", "reportlab",
+    "svglib", "reportlab", "resvg_py",
     "yaml", "toml", "jsonschema", "aiohttp", "httpx",
     # rembg и его зависимости
     "rembg", "onnxruntime", "pymatting", "skimage", "pooch",
@@ -81,14 +81,44 @@ def _is_allowed(top):
     return False
 
 
-def _check_file(path):
-    """Возвращает список (lineno, что_импортируется, почему_плохо)."""
+def check_source(src):
+    """Проверить текст Python-кода по AST. Возвращает [(lineno, модуль, почему)]."""
     bad = []
     try:
-        src = path.read_text(encoding="utf-8")
         tree = ast.parse(src)
     except Exception as e:
-        return [(0, f"<parse error>", str(e))]
+        return [(0, "<parse error>", str(e))]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if not _is_allowed(top):
+                    bad.append((node.lineno, alias.name,
+                                "импорт из внешнего модуля"))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level and node.level > 0:
+                continue
+            if node.module is None:
+                continue
+            top = node.module.split(".")[0]
+            if not _is_allowed(top):
+                bad.append((node.lineno, node.module,
+                            "from-импорт из внешнего модуля"))
+    return bad
+
+
+def _check_file(path):
+    """Возвращает список (lineno, что_импортируется, почему_плохо)."""
+    try:
+        src = path.read_text(encoding="utf-8")
+    except Exception as e:
+        return [(0, "<read error>", str(e))]
+    return check_source(src)
+
+
+def _unused_old_body():
+    bad = []
+    tree = ast.parse("")
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:

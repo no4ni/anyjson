@@ -35,14 +35,28 @@ def _read_text(path: Path):
     return raw.decode("utf-8", errors="replace"), "utf-8"
 
 
+def _retry_io(fn, *args, **kwargs):
+    """Повторяет файловую операцию при временной блокировке Windows (WinError 32 / PermissionError)."""
+    import time as _t
+    for _attempt in range(8):
+        try:
+            return fn(*args, **kwargs)
+        except PermissionError:
+            if _attempt == 7:
+                raise
+            _t.sleep(0.05 * (_attempt + 1))
+
+
 def _write_text(path: Path, text: str, enc: str) -> None:
-    if enc == "utf-8-sig":
-        path.write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8"))
-    else:
-        # newline="" обязателен: иначе Path.write_text на Windows сам
-        # конвертирует \n -> \r\n, а код уже сделал это выше -> двойной CR.
-        with open(path, "w", encoding=enc, newline="") as f:
-            f.write(text)
+    def _do():
+        if enc == "utf-8-sig":
+            path.write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8"))
+        else:
+            # newline="" обязателен: иначе Path.write_text на Windows сам
+            # конвертирует \n -> \r\n, а код уже сделал это выше -> двойной CR.
+            with open(path, "w", encoding=enc, newline="") as f:
+                f.write(text)
+    _retry_io(_do)
 
 
 def _as_bool(v, default: bool) -> bool:
@@ -202,16 +216,180 @@ def _check_py_syntax(text: str, path: Path):
             _msg += chr(10) + "    " + e.text.rstrip()
             if e.offset:
                 _msg += chr(10) + "    " + " " * (e.offset - 1) + "^"
+        if e.lineno:
+            _src_lines = text.splitlines()
+            _ctx_start = max(1, e.lineno - 4)
+            _ctx_end = min(len(_src_lines), e.lineno + 4)
+            _msg += chr(10) + "📋 Контекст вокруг строки " + str(e.lineno) + ":"
+            for _ln_idx in range(_ctx_start, _ctx_end + 1):
+                _mark = " -> " if _ln_idx == e.lineno else "    "
+                _msg += chr(10) + f"{_mark}{_ln_idx:4d} | {_src_lines[_ln_idx - 1]}"
         _msg += chr(10) + "Файл НЕ изменён. Для промежуточной правки — «без_проверки»: true."
         return _msg
     except Exception as e:
         return "⛔ Ошибка компиляции " + path.name + ": " + str(e) + chr(10) + "Файл НЕ изменён."
+    try:
+        _actions_dir = Path(__file__).resolve().parent
+        if path.resolve().parent == _actions_dir and not path.name.startswith("__"):
+            from _core._validate_imports import check_source, format_report
+            _bad = check_source(text)
+            if _bad:
+                return (
+                    format_report({path.name: _bad})
+                    + chr(10) + "💡 Файл НЕ изменён: сначала добавь пакет в ALLOWED_THIRD (_core/_validate_imports.py) или вынеси код в side/."
+                )
+    except Exception:
+        pass
+    return None
+
+
+def _check_js_syntax(text: str, path: Path):
+    """Возвращает строку ошибки, если text — сломанный JavaScript, иначе None."""
+    if path.suffix.lower() != ".js":
+        return None
+    import shutil as _sh
+    import subprocess as _sp
+    import tempfile as _tf
+
+    _node = _sh.which("node")
+    if _node:
+        _tmp_path = None
+        try:
+            with _tf.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as _tfp:
+                _tfp.write(text)
+                _tmp_path = _tfp.name
+            _res = _sp.run([_node, "--check", _tmp_path], capture_output=True, text=True, timeout=10)
+            if _res.returncode != 0:
+                _err = (_res.stderr or _res.stdout or "").strip()
+                if _tmp_path:
+                    _err = _err.replace(_tmp_path, path.name)
+                return (
+                    f"⛔ Синтаксическая ошибка JS в {path.name}:\n{_err}\n"
+                    "Файл НЕ изменён. Используй «заменить_текст» для точечной правки или «без_проверки»: true."
+                )
+            return None
+        except Exception:
+            pass
+        finally:
+            if _tmp_path:
+                try:
+                    Path(_tmp_path).unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+    # Встроенный лексер-валидатор JS (если node не установлен в PATH)
+    stack = []
+    pairs = {"{": "}", "(": ")", "[": "]"}
+    closing = {"}": "{", ")": "(", "]": "["}
+    in_str = None
+    in_line_comment = False
+    in_block_comment = False
+    line_no = 1
+    col_no = 0
+    n = len(text)
+    i = 0
+
+    for idx_l, raw_ln in enumerate(text.splitlines(), 1):
+        if "${" in raw_ln and "`" not in raw_ln:
+            return (
+                f"⛔ Синтаксическая ошибка JS в {path.name} (строка {idx_l}): найден шаблон ${{...}} без обратных кавычек `...`:\n"
+                f"    {raw_ln.strip()}\nФайл НЕ изменён. Используй «заменить_текст»."
+            )
+        if "/^(||||" in raw_ln:
+            return (
+                f"⛔ Синтаксическая ошибка JS в {path.name} (строка {idx_l}): повреждённое регулярное выражение:\n"
+                f"    {raw_ln.strip()}\nФайл НЕ изменён. Используй «заменить_текст»."
+            )
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch == "\n":
+            if in_str in ("'", '"'):
+                return (
+                    f"⛔ Синтаксическая ошибка JS в {path.name} (строка {line_no}): незакрытый строковый литерал ({in_str}) до конца строки.\n"
+                    "Файл НЕ изменён. Используй «заменить_текст»."
+                )
+            in_line_comment = False
+            line_no += 1
+            col_no = 0
+            i += 1
+            continue
+        col_no += 1
+
+        if in_line_comment:
+            i += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                col_no += 1
+                continue
+            i += 1
+            continue
+        if in_str:
+            if ch == "\\":
+                i += 2
+                col_no += 1
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            i += 2
+            col_no += 1
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            col_no += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_str = ch
+            i += 1
+            continue
+
+        if ch in pairs:
+            stack.append((ch, line_no, col_no))
+        elif ch in closing:
+            if not stack or stack[-1][0] != closing[ch]:
+                exp = pairs[stack[-1][0]] if stack else "ничего"
+                return (
+                    f"⛔ Синтаксическая ошибка JS в {path.name} (строка {line_no}, поз. {col_no}): "
+                    f"лишняя закрывающая '{ch}' (ожидалось '{exp}').\n"
+                    "Файл НЕ изменён. Используй «заменить_текст»."
+                )
+            stack.pop()
+        i += 1
+
+    if in_str:
+        return f"⛔ Синтаксическая ошибка JS в {path.name}: незакрытый литерал {in_str} в конце файла.\nФайл НЕ изменён."
+    if stack:
+        op, ln_o, col_o = stack[-1]
+        return (
+            f"⛔ Синтаксическая ошибка JS в {path.name} (строка {ln_o}, поз. {col_o}): "
+            f"незакрытая скобка '{op}'.\nФайл НЕ изменён. Используй «заменить_текст»."
+        )
+    return None
+
+
+def _check_code_syntax(text: str, path: Path):
+    """Единая проверка синтаксиса для *.py и *.js перед записью."""
+    suf = path.suffix.lower()
+    if suf == ".py":
+        return _check_py_syntax(text, path)
+    if suf == ".js":
+        return _check_js_syntax(text, path)
     return None
 
 
 def _syn_ok_note(path: Path, skip_check: bool) -> str:
-    """Пометка «· синтаксис OK» для .py, когда проверка реально была."""
-    if skip_check or path.suffix.lower() != ".py":
+    """Пометка «· синтаксис OK» для .py/.js, когда проверка реально была."""
+    if skip_check or path.suffix.lower() not in (".py", ".js"):
         return ""
     return " · синтаксис OK"
 
@@ -246,7 +424,7 @@ def _backup_and_write(path, text: str, enc: str, no_backup: bool = False):
         _dst = path.with_name(path.name + ".bak_" + _ts + "_" + str(_i))
         _i += 1
     try:
-        shutil.copy2(path, _dst)
+        _retry_io(shutil.copy2, path, _dst)
     except Exception as e:
         return "", "❌ Бэкап не создан — запись отменена: " + str(e)
     try:
@@ -264,44 +442,26 @@ def replace_text(args: dict) -> str:
       путь (обяз.)      — путь к файлу (или "память" / "memory" для файла памяти агента); алиас: файл
       найти (обяз.)     — что искать (X); алиасы: что, старое
       заменить (обяз.)  — на что заменить (Y); алиасы: на, новое, на_что
-      все               — заменить все вхождения (по умолчанию true)
+      все               — заменить все вхождения (по умолчанию false: заменяет первое и подсказывает, если нашлось больше)
       регулярка         — трактовать «найти» как regex (по умолчанию false)
       регистр           — учитывать регистр (по умолчанию true)
       предпросмотр      — не писать файл, только показать diff и счётчик
-      без_бэкапа        — не создавать .bak_<TS> перед записью (по умолчанию
-                          false). Бэкап создаётся при любой реальной записи
-                          во всех режимах (обычный, CRLF, нестрогий);
-                          при ошибке бэкапа запись отменяется.
-      показать_близкое  — при «не найдено» показать похожие строки
-                          (по умолчанию true)
+      без_бэкапа        — не создавать .bak_<TS> перед записью (по умолчанию false). Бэкап создаётся при любой реальной записи во всех режимах (обычный, CRLF, нестрогий); при ошибке бэкапа запись отменяется.
+      показать_близкое  — при «не найдено» показать похожие строки (по умолчанию true)
       порог             — 0..1, минимальное сходство (по умолчанию 0.5)
       строк_в_контексте — сколько похожих строк показать (по умолчанию 3)
-      без_проверки      — для *.py: отключить предварительную проверку
-                          синтаксиса перед записью (по умолчанию false).
-                          Без этого правка .py, ломающая компиляцию,
-                          НЕ записывается: возвращается «⛔ Синтаксическая
-                          ошибка» с позицией и сниппетом. Обход нужен для
-                          промежуточных правок в два прохода.
-      без_отступов      — точечная замена подстрок без затрагивания
-                          ведущих пробелов. Разбивает «найти» и «заменить»
-                          на строки, сравнивает lstrip()-версии, при
-                          совпадении заменяет только непробельную часть,
-                          сохраняя оригинальный отступ. Идеально для .py.
+      без_проверки      — для *.py: отключить проверку синтаксиса перед записью (по умолчанию false; без неё сломанный код не пишется).
+      без_отступов      — точечная замена по строкам без затрагивания ведущих пробелов (сравнение по lstrip() с сохранением оригинального отступа; требует равного числа строк).
       слабый_отступ     — ведущие пробелы/табы в каждой строке якоря
                           трактуются как [ \\t]* при поиске (не пересекает строки). По умолчанию
                           false для .py, true для остальных. Включай явно
                           для .py, если отступы в якоре и файле расходятся.
                           Замена должна содержать корректные отступы.
 
-    Нестрогий поиск: если точное совпадение не найдено, движок всегда
-    пробует «гибкий» вариант — NBSP/пробел, тире/дефис, кавычки
-    «»/""/'' считаются взаимозаменяемыми. При срабатывании правится
-    ТОЛЬКО найденный фрагмент, остальной файл не изменяется.
+    Нестрогий поиск (fallback): NBSP/пробел, тире/дефис и кавычки «»/""/'' взаимозаменяемы; правится только найденный фрагмент.
 
     Пример:
-      {"заменить_текст": {"путь": "C:/temp/a.txt",
-                          "найти": "foo",
-                          "заменить": "bar"}}
+      {"заменить_текст": {"путь": "C:/temp/a.txt", "найти": "foo", "заменить": "bar"}}
     """
     file_arg = args.get("путь") or args.get("файл")
     if not file_arg:
@@ -322,7 +482,8 @@ def replace_text(args: dict) -> str:
     find_s = str(find_arg)
     repl_s = str(repl_arg)
     use_regex = _as_bool(args.get("регулярка", args.get("regex")), False)
-    replace_all = _as_bool(args.get("все"), True)
+    replace_all = _as_bool(args.get("все"), False)
+    total_found = 0
     case_sensitive = _as_bool(args.get("регистр"), True)
     preview = _as_bool(args.get("предпросмотр"), False)
     skip_check = _as_bool(args.get("без_проверки"), False)
@@ -357,6 +518,126 @@ def replace_text(args: dict) -> str:
         text, enc = _read_text(path)
     except Exception as e:
         return f"❌ Не удалось прочитать файл: {e}"
+
+    if _is_memory_alias:
+        import json as _json_mem
+        try:
+            _mem_items = _json_mem.loads(text)
+        except Exception as _je:
+            return f"⛔ Ошибка чтения JSON в {path.name}: {_je}"
+        if not isinstance(_mem_items, list):
+            return f"⛔ Ожидался список в {path.name}, получено: {type(_mem_items).__name__}"
+
+        _flags_m = 0 if case_sensitive else re.IGNORECASE
+        _find_candidates = []
+        _raw_f = find_s.strip()
+        if _raw_f.endswith(","):
+            _raw_f_nocomma = _raw_f[:-1].strip()
+        else:
+            _raw_f_nocomma = _raw_f
+        for _cand_raw in (find_s, _raw_f, _raw_f_nocomma):
+            if _cand_raw and _cand_raw not in _find_candidates:
+                _find_candidates.append(_cand_raw)
+            if len(_cand_raw) >= 2 and _cand_raw.startswith('"') and _cand_raw.endswith('"'):
+                try:
+                    _unq = _json_mem.loads(_cand_raw)
+                    if isinstance(_unq, str) and _unq not in _find_candidates:
+                        _find_candidates.append(_unq)
+                except Exception:
+                    pass
+
+        _repl_clean = repl_s
+        _rs_strip = repl_s.strip()
+        if _rs_strip.endswith(","):
+            _rs_strip = _rs_strip[:-1].strip()
+        if len(_rs_strip) >= 2 and _rs_strip.startswith('"') and _rs_strip.endswith('"'):
+            try:
+                _unq_r = _json_mem.loads(_rs_strip)
+                if isinstance(_unq_r, str):
+                    _repl_clean = _unq_r
+            except Exception:
+                pass
+
+        def _apply_mem_pattern(_pat_obj, _limit_one):
+            _new_list = []
+            _total_cnt = 0
+            _ex_m = []
+            _removed_cnt = 0
+            for _item in _mem_items:
+                if not isinstance(_item, str):
+                    _new_list.append(_item)
+                    continue
+                if _limit_one and _total_cnt >= 1:
+                    _new_list.append(_item)
+                    continue
+                _rem_limit = (1 - _total_cnt) if _limit_one else 0
+                _repl_arg_m = _repl_clean if use_regex else (lambda m: _repl_clean)
+                _updated, _c = _pat_obj.subn(_repl_arg_m, _item, count=_rem_limit)
+                if _c > 0:
+                    _total_cnt += _c
+                    if len(_ex_m) < 5:
+                        _ex_m.append((_item, _updated if _updated.strip() else "<удалено>"))
+                    if _updated.strip():
+                        _new_list.append(_updated)
+                    else:
+                        _removed_cnt += 1
+                else:
+                    _new_list.append(_item)
+            return _new_list, _total_cnt, _ex_m, _removed_cnt
+
+        _matched_items = None
+        _cnt_m = 0
+        _total_found_m = 0
+        _examples_m = []
+        _removed_m = 0
+        _used_fuzzy_m = False
+
+        for _cand in _find_candidates:
+            if use_regex:
+                try:
+                    _pat_m = re.compile(_cand, _flags_m)
+                except re.error as _re_err:
+                    return f"❌ Ошибка в регулярном выражении: {_re_err}"
+            else:
+                _pat_m = re.compile(re.escape(_cand), _flags_m)
+            _, _tot_c, _, _ = _apply_mem_pattern(_pat_m, False)
+            if _tot_c > 0:
+                _total_found_m = _tot_c
+                _matched_items, _cnt_m, _examples_m, _removed_m = _apply_mem_pattern(_pat_m, not replace_all)
+                break
+
+        if _cnt_m == 0 and not use_regex:
+            for _cand in _find_candidates:
+                _flex_m = _flexible_pattern(_cand) if _cand else ""
+                if not _flex_m:
+                    continue
+                try:
+                    _pat_mf = re.compile(_flex_m, _flags_m)
+                except re.error:
+                    continue
+                _, _tot_c, _, _ = _apply_mem_pattern(_pat_mf, False)
+                if _tot_c > 0:
+                    _total_found_m = _tot_c
+                    _matched_items, _cnt_m, _examples_m, _removed_m = _apply_mem_pattern(_pat_mf, not replace_all)
+                    _used_fuzzy_m = True
+                    break
+
+        if _cnt_m > 0:
+            _new_mem_text = _json_mem.dumps(_matched_items, ensure_ascii=False, indent=2) + "\n"
+            _multi_hint_m = (
+                f'\n💡 Найдено вхождений: {_total_found_m} (заменено только первое). Чтобы заменить все, передай "все": true.'
+                if (not replace_all and _total_found_m > 1) else ""
+            )
+            _fuzzy_note = " (гибкий поиск)" if _used_fuzzy_m else ""
+            _rem_note = f", удалено пустых записей: {_removed_m}" if _removed_m else ""
+            if preview:
+                _out = f"👁 [предпросмотр] Заменилось бы {_cnt_m} вхождений в {path.name}{_fuzzy_note}{_rem_note}:"
+                return _out + _multi_hint_m + _build_diff_out(text, _new_mem_text, _examples_m)
+            _bak, _berr = _backup_and_write(path, _new_mem_text, enc, no_backup)
+            if _berr:
+                return _berr
+            _out = f"✅ Заменено {_cnt_m} вхождений в {path.name} (кодировка {enc}{_fuzzy_note}{_rem_note})" + _bak_note(_bak) + _multi_hint_m
+            return _out + _build_diff_out(text, _new_mem_text, _examples_m)
 
     # Файл может быть CRLF. Нормализуем до LF — иначе поиск
     # по «найти» из JSON (без \r) не совпадает. При записи вернём обратно.
@@ -400,7 +681,7 @@ def replace_text(args: dict) -> str:
         
         # Выполняем замену (только первое вхождение, если replace_all=False)
         count = 1 if not replace_all else 0
-        new_text = pattern.sub(replacement_text, text, count=count)
+        new_text = pattern.sub(lambda m: replacement_text, text, count=count)
         cnt = 1 if new_text != text else 0
         
         if cnt == 0:
@@ -491,6 +772,8 @@ def replace_text(args: dict) -> str:
                                           m.end() - m.start(), repl_s))
             return repl_s
         new_text, cnt = pattern.subn(_repl, text, count=_limit)
+        if cnt > 0:
+            total_found = cnt if replace_all else len(pattern.findall(text))
     else:
         # Точный поиск — через regex, с теми же границами слова.
         # Так «записать_файл» не цепляет «перезаписать_файл»,
@@ -526,6 +809,8 @@ def replace_text(args: dict) -> str:
             return repl_s
 
         new_text, cnt = _pat_plain.subn(_repl_plain, text, count=_limit_plain)
+        if cnt > 0:
+            total_found = cnt if replace_all else len(_pat_plain.findall(text))
 
     if cnt == 0:
         # --- попытка 2: нормализация переводов строк (CRLF <-> LF) ---
@@ -541,7 +826,12 @@ def replace_text(args: dict) -> str:
                 if not _v or _v == find_s:
                     continue
                 if _v in text:
-                    _cnt2 = text.count(_v) if replace_all else 1
+                    _total2 = text.count(_v)
+                    _cnt2 = _total2 if replace_all else 1
+                    _multi_hint2 = (
+                        f'\n💡 Найдено вхождений: {_total2} (заменено только первое). Чтобы заменить все, передай "все": true.'
+                        if (not replace_all and _total2 > 1) else ""
+                    )
                     if replace_all:
                         _new2 = text.replace(_v, repl_s)
                     else:
@@ -556,7 +846,7 @@ def replace_text(args: dict) -> str:
                                 _out = _pe + "\n\n" + _out
                             else:
                                 _out += _syn_ok_note(path, skip_check)
-                        return _out + _build_diff_out(text, _new2, [])
+                        return _out + _multi_hint2 + _build_diff_out(text, _new2, [])
                     if not skip_check:
                         _we = _check_py_syntax(_new2, path)
                         if _we:
@@ -569,7 +859,7 @@ def replace_text(args: dict) -> str:
                     return ("✅ Заменено " + str(_cnt2) + " вхождений в "
                             + path.name + " (нашлось после нормализации "
                             "переводов строк)" + _syn_ok_note(path, skip_check)
-                            + _bak_note(_bak))
+                            + _bak_note(_bak) + _multi_hint2)
 
         # --- попытка 3: нестрогий поиск (всегда как fallback) ---
         # ВАЖНО (багфикс): раньше здесь нормализовали ВЕСЬ файл и
@@ -596,6 +886,11 @@ def replace_text(args: dict) -> str:
                     return repl_s
                 _new3, _cnt3 = _pat.subn(_repl3, text, count=_limit3)
                 if _cnt3 > 0:
+                    _total3 = _cnt3 if replace_all else len(_pat.findall(text))
+                    _multi_hint3 = (
+                        f'\n💡 Найдено вхождений: {_total3} (заменено только первое). Чтобы заменить все, передай "все": true.'
+                        if (not replace_all and _total3 > 1) else ""
+                    )
                     if preview:
                         _out = ("👁 [предпросмотр, нестрого] Заменилось бы "
                                 + str(_cnt3) + " вхождений в " + path.name
@@ -606,7 +901,7 @@ def replace_text(args: dict) -> str:
                                 _out = _pe + "\n\n" + _out
                             else:
                                 _out += _syn_ok_note(path, skip_check)
-                        return _out + _build_diff_out(text, _new3, _ex3)
+                        return _out + _multi_hint3 + _build_diff_out(text, _new3, _ex3)
                     if not skip_check:
                         _we = _check_py_syntax(_new3, path)
                         if _we:
@@ -619,7 +914,7 @@ def replace_text(args: dict) -> str:
                             + path.name + " (нестрогий режим — гибкий "
                             "поиск NBSP/тире/кавычек; остальной файл "
                             "не изменён)"
-                            + _syn_ok_note(path, skip_check) + _bak_note(_bak))
+                            + _syn_ok_note(path, skip_check) + _bak_note(_bak) + _multi_hint3)
 
         # --- попытка 4: показать похожие строки ---
         out = "❌ Совпадений не найдено в " + path.name
@@ -744,50 +1039,13 @@ def replace_text(args: dict) -> str:
                 out += NL + _s
             out += NL + NL
 
-        out += "🤔 Ближайшие совпадения:"
-        for _r, _i, _ls in candidates:
-            out += NL + NL
-            out += "  📄 стр. " + str(_i + 1) + ":"
-            _block_end = min(len(text_lines), _i + len(_find_lines))
-            _file_block = text_lines[_i:_block_end]
-            _diff = list(_df.unified_diff(
-                _find_lines, _file_block,
-                fromfile="ищем", tofile="в файле",
-                lineterm="", n=0,
-            ))
-            _any_diff = False
-            for _d in _diff:
-                if (_d.startswith("---") or _d.startswith("+++")
-                        or _d.startswith("@@")):
-                    continue
-                _any_diff = True
-                if _d.startswith("- ") or _d.startswith("+ "):
-                    _prefix = _d[:2]
-                    _content = _d[2:]
-                elif _d.startswith("  "):
-                    _prefix = "  "
-                    _content = _d[2:]
-                elif _d.startswith("-") or _d.startswith("+"):
-                    _prefix = _d[0]
-                    _content = _d[1:]
-                else:
-                    _prefix = ""
-                    _content = _d
-                if len(_content) <= 200:
-                    _line_show = _prefix + _content
-                else:
-                    _line_show = _prefix + _content[:200] + "…"
-                out += NL + "    " + _line_show
-
-            if not _any_diff:
-                out += NL + "    (строки идентичны по тексту — "
-                out += "проверь невидимые символы: NBSP, tab, trailing spaces)"
-            # если «найти» длиннее, чем осталось в файле
-            if len(_find_lines) > len(_file_block):
-                out += NL + ("    ⚠️ в файле после этой строки только "
-                             + str(len(_file_block)) + " строк(и), "
-                             + "а в «найти» — " + str(len(_find_lines)))
-        _c0_r, _c0_i, _ = candidates[0]
+        _c0_r, _c0_i, _ = next(iter(candidates))
+        _c0_block = text_lines[_c0_i:min(len(text_lines), _c0_i + len(_find_lines))]
+        if _c0_block == _find_lines:
+            out += "⚠️ Строки идентичны по тексту — проверь невидимые символы (NBSP, tab, trailing spaces)." + NL + NL
+        elif len(_find_lines) > len(_c0_block):
+            out += ("⚠️ В файле после стр. " + str(_c0_i + 1) + " только "
+                    + str(len(_c0_block)) + " строк(и), а в «найти» — " + str(len(_find_lines)) + "." + NL + NL)[0]
         _c0_start = max(1, _c0_i + 1)
         _c0_end = min(len(text_lines), _c0_i + max(len(_find_lines), 5))
         _exact_snip = NL.join(text_lines[_c0_start - 1:_c0_end])
@@ -803,18 +1061,22 @@ def replace_text(args: dict) -> str:
         )
         return out
 
+    _multi_hint = (
+        f'\n💡 Найдено вхождений: {total_found} (заменено только первое). Чтобы заменить все, передай "все": true.'
+        if (not replace_all and total_found > 1) else ""
+    )
     if preview:
         _out = f"👁 [предпросмотр] Заменилось бы {cnt} вхождений в {path.name}:"
         if not skip_check:
-            _pe = _check_py_syntax(new_text, path)
+            _pe = _check_code_syntax(new_text, path)
             if _pe:
                 _out = _pe + "\n\n" + _out
             else:
                 _out += _syn_ok_note(path, skip_check)
-        return _out + _build_diff_out(text, new_text, examples)
+        return _out + _multi_hint + _build_diff_out(text, new_text, examples)
 
     if not skip_check:
-        _we = _check_py_syntax(new_text, path)
+        _we = _check_code_syntax(new_text, path)
         if _we:
             return _we
 
@@ -844,5 +1106,156 @@ def replace_text(args: dict) -> str:
         return _berr
 
     _out = (f"✅ Заменено {cnt} вхождений в {path.name} (кодировка {enc})"
-            + _syn_ok_note(path, skip_check) + _bak_note(_bak))
+            + _syn_ok_note(path, skip_check) + _bak_note(_bak) + _multi_hint)
     return _out + _build_diff_out(text, new_text, examples)
+
+
+def _parse_ranges(ranges_arg, total_lines):
+    """Парсит «диапазоны». Возвращает (список (start,end), ошибка)."""
+    if ranges_arg is None:
+        return None, "❌ Не указан параметр «диапазоны»"
+    if isinstance(ranges_arg, (list, tuple)):
+        parts = []
+        for item in ranges_arg:
+            if isinstance(item, (int, float)):
+                parts.append(str(int(item)))
+            else:
+                parts.extend(re.split(r"[;,]", str(item)))
+    elif isinstance(ranges_arg, (int, float)):
+        parts = [str(int(ranges_arg))]
+    else:
+        parts = re.split(r"[;,]", str(ranges_arg))
+    parts = [p.strip() for p in parts if p and p.strip()]
+    if not parts:
+        return None, "❌ Пустой параметр «диапазоны»"
+    pairs = []
+    for p in parts:
+        m = re.fullmatch(r"(\d+)\s*-\s*(\d+)", p)
+        if m:
+            s, e = int(m.group(1)), int(m.group(2))
+        elif re.fullmatch(r"\d+", p):
+            s = e = int(p)
+        else:
+            return None, f"❌ Неверный формат диапазона: {p!r} (ожидается N или N-M)"
+        if s < 1:
+            return None, f"❌ Номер строки должен быть ≥ 1: {p}"
+        if s > e:
+            return None, f"❌ Начало диапазона больше конца: {p}"
+        if e > total_lines:
+            return None, f"❌ Диапазон {p} за пределами файла (строк: {total_lines})"
+        pairs.append((s, e))
+    return pairs, None
+
+
+@register(["изменить_отступы", "сдвинуть_отступы"])
+def change_indents(args: dict) -> str:
+    """Сдвинуть отступы у строк файла в указанных диапазонах.
+
+    Параметры:
+      путь (обяз.)      — путь к файлу; алиас: файл
+      диапазоны (обяз.) — "1-100;300-400", ["1-100","300"], "17" или 17;
+                          номера 1-базные, включительно
+      сдвиг (обяз.)     — целое, например 4 (добавить) или -4 (убрать);
+                          таб в начале = 4 пробела. Пустые строки не трогаются.
+      предпросмотр      — не писать файл, только diff (по умолч. false)
+      без_бэкапа        — не создавать .bak_<TS> (по умолч. false)
+      без_проверки      — для *.py отключить проверку синтаксиса (по умолч. false)
+    """
+    file_arg = args.get("путь") or args.get("файл")
+    if not file_arg:
+        return "❌ Не указан параметр «путь»"
+
+    ranges_arg = args.get("диапазоны", args.get("диапазон", args.get("range")))
+    if ranges_arg is None:
+        return "❌ Не указан параметр «диапазоны»"
+
+    shift_raw = args.get("сдвиг", args.get("shift"))
+    if shift_raw is None:
+        return "❌ Не указан параметр «сдвиг»"
+    try:
+        shift = int(shift_raw)
+    except (TypeError, ValueError):
+        return f"❌ «сдвиг» должен быть целым числом, получено: {shift_raw!r}"
+    if shift == 0:
+        return "❌ «сдвиг» не может быть 0"
+
+    preview = _as_bool(args.get("предпросмотр"), False)
+    skip_check = _as_bool(args.get("без_проверки"), False)
+    no_backup = _as_bool(args.get("без_бэкапа", args.get("no_backup")), False)
+
+    path = Path(file_arg).expanduser()
+    if not path.exists():
+        return f"❌ Файл не найден: {path}"
+    if not path.is_file():
+        from _utils import not_a_file_msg
+        return not_a_file_msg(path)
+    forbidden = _is_forbidden(path)
+    if forbidden:
+        return f"❌ Запись в {forbidden} запрещена"
+
+    try:
+        text, enc = _read_text(path)
+    except Exception as e:
+        return f"❌ Не удалось прочитать файл: {e}"
+
+    _orig_crlf = "\r\n" in text
+    if _orig_crlf:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+
+    lines = text.split("\n")
+    total = len(lines)
+    pairs, err = _parse_ranges(ranges_arg, total)
+    if err:
+        return err
+
+    touched = 0
+    changed = 0
+    for (s, e) in pairs:
+        for i in range(s - 1, e):
+            ln = lines[i]
+            if not ln.strip():
+                continue
+            touched += 1
+            if shift > 0:
+                new_ln = " " * shift + ln
+            else:
+                stripped = ln.lstrip(" ")
+                lead = len(ln) - len(stripped)
+                if not stripped:
+                    continue
+                cut = min(lead, -shift)
+                new_ln = ln[cut:]
+            if new_ln != ln:
+                lines[i] = new_ln
+                changed += 1
+
+    if changed == 0:
+        return f"ℹ️ Нечего менять в {path.name}: сдвиг {shift:+d} не затронул ни одной непустой строки"
+
+    new_text = "\n".join(lines)
+
+    if preview:
+        _out = (f"👁 [предпросмотр] Сдвиг {shift:+d} затронул бы {changed} из "
+                f"{touched} непустых строк в {path.name}:")
+        if not skip_check:
+            _pe = _check_code_syntax(new_text, path)
+            if _pe:
+                _out = _pe + "\n\n" + _out
+            else:
+                _out += _syn_ok_note(path, skip_check)
+        return _out + _build_diff_out(text, new_text, [])
+
+    if not skip_check:
+        _we = _check_code_syntax(new_text, path)
+        if _we:
+            return _we
+
+    _new_to_write = new_text.replace("\n", "\r\n") if _orig_crlf else new_text
+    _bak, _berr = _backup_and_write(path, _new_to_write, enc, no_backup)
+    if _berr:
+        return _berr
+
+    _out = (f"✅ Сдвинуты отступы у {changed} из {touched} непустых строк "
+            f"в {path.name} (сдвиг {shift:+d}, кодировка {enc})"
+            + _syn_ok_note(path, skip_check) + _bak_note(_bak))
+    return _out + _build_diff_out(text, new_text, [])
