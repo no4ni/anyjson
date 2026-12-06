@@ -393,8 +393,8 @@ def _run_with_spinner(action: str, handler, params):
         while not done.is_set():
             now = _tm.monotonic()
             if now - state["last_ext"] >= 0.7:
-                el = now - t0
-                msg = f"\r\033[93m{frames[i % len(frames)]} {action}… {el:.1f}с\033[0m   "
+                el = max(1, int(round(now - t0)))
+                msg = f"\r\033[93m{frames[i % len(frames)]} {action}… {el}с\033[0m   "
                 try:
                     orig_stdout.write(msg)
                     orig_stdout.flush()
@@ -402,7 +402,7 @@ def _run_with_spinner(action: str, handler, params):
                 except Exception:
                     break
                 i += 1
-            done.wait(0.15)
+            done.wait(1.0)
 
     def _input_hook(*a, **kw):
         done.set()

@@ -1699,6 +1699,38 @@ def _process_command_input_inner(input_str: str, pre_notes=None) -> None:
                     f"склеил и выполнил последовательно. В следующий раз ставь ||| вплотную к }} или используй {{\"параллельно\": [...]}}."
                 ]
 
+    # === Автозакрытие inline-heredoc перед }}||| в цепочке ===
+    _OPEN_HD_CH = chr(60) * 3
+    _CLOSE_HD_CH = chr(62) * 3
+    if input_str and _OPEN_HD_CH in input_str and "|||" in input_str:
+        _hd_d = 0
+        _hd_i = 0
+        _hd_last_open = -1
+        _hd_n = len(input_str)
+        while _hd_i < _hd_n:
+            if input_str.startswith(_OPEN_HD_CH, _hd_i):
+                if _hd_d == 0:
+                    _hd_last_open = _hd_i
+                _hd_d += 1
+                _hd_i += 3
+            elif input_str.startswith(_CLOSE_HD_CH, _hd_i) and _hd_d > 0:
+                _hd_d -= 1
+                _hd_i += 3
+            else:
+                _hd_i += 1
+        if _hd_d > 0 and _hd_last_open >= 0:
+            _hd_tail = input_str[_hd_last_open + 3:]
+            _m_hd_sep = re.search(r'([\t ]*(?:\r?\n[\t ]*)*[\}\]]+)[\t ]*\|\|\|\s*(?=\{)', _hd_tail)
+            if _m_hd_sep:
+                _ins_at = _hd_last_open + 3 + _m_hd_sep.start(1)
+                _prefix_hd = input_str[:_ins_at]
+                _need_nl_hd = "" if (not _prefix_hd or _prefix_hd.endswith(("\n", "\r"))) else "\n"
+                input_str = _prefix_hd + _need_nl_hd + (_CLOSE_HD_CH * _hd_d) + input_str[_ins_at:]
+                pre_notes = list(pre_notes or []) + [
+                    "⚠️ Автопочин inline-heredoc: закрывающий " + (_CLOSE_HD_CH * _hd_d)
+                    + " перед }}||| отсутствовал — вставил автоматически."
+                ]
+
     # === Фаза 1: разбор (без выполнения) ===
     _whole_py = _extract_bare_python(input_str)
     if _whole_py is not None:

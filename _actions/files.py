@@ -964,11 +964,14 @@ def list_files(args):
       скрытые  — если true, показывать файлы, начинающиеся с "."
       бэкапы   — если true, показать ТОЛЬКО файлы *.bak_* (по умолчанию false — бэкапы скрыты). Алиасы: только_бэкапы, bak
       страница — номер страницы, 1-based (по умолчанию 1)
-      размер   — элементов на странице (по умолчанию 100, максимум 500)
+      размер   — элементов на странице (число, по умолчанию 100, макс. 500; алиас: на_странице) ИЛИ строковый фильтр размера файла (">100КБ", "<=5MB", "100КБ..10МБ")
       маска    — glob-фильтр по имени файла/папки (*.py, checkpoint-*, *log*)
       рекурсивно — true: обходить подпапки. Показывает только файлы
                    с путями относительно «путь». Маска применяется
                    к имени и к относительному пути. По умолчанию false.
+      мин_размер — минимальный размер файла (число в байтах или строка: "100КБ", "5MB", "1.5ГБ"). Алиасы: от_размера, больше
+      макс_размер — максимальный размер файла (число в байтах или строка: "10МБ", "500KB"). Алиасы: до_размера, меньше
+      фильтр_размера — строковое условие размера: ">100КБ", "<=5MB", "100КБ..10МБ". При любом фильтре размера папки скрываются.
       таймаут    — лимит времени сканирования в секундах (по умолчанию 30).
                    Если папка огромная и время вышло, вернёт уже собранную часть.
 
@@ -980,6 +983,7 @@ def list_files(args):
       {"список_файлов": {"путь": "E:/Jericho"}}
       {"файлы": {"путь": "E:/Jericho", "скрытые": true, "страница": 2}}
       {"список_файлов": {"путь": "E:/big", "размер": 300, "таймаут": 30}}
+      {"список_файлов": {"путь": "E:/docs", "маска": "*.txt", "рекурсивно": true, "мин_размер": "100КБ"}}
     """
     path = args.get("путь", "") or "."
     if not os.path.exists(path):
@@ -995,6 +999,84 @@ def list_files(args):
                 f"Это файл, не папка.\n"
                 f"Размер: {size} Б\n"
                 f"Изменён: {mtime}")
+
+    def _parse_size_bytes(val):
+        if val is None or val == "":
+            return None
+        if isinstance(val, (int, float)):
+            return int(val)
+        s = str(val).strip().lower().replace(",", ".")
+        m = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*(б|b|кб|киб|kb|kib|k|мб|миб|mb|mib|m|гб|гиб|gb|gib|g|тб|тиб|tb|tib|t)?$", s)
+        if not m:
+            raise ValueError(f"Некорректный размер: {val!r}")
+        num = float(m.group(1))
+        unit = m.group(2) or "b"
+        mult = {
+            "б": 1, "b": 1,
+            "кб": 1024, "киб": 1024, "kb": 1024, "kib": 1024, "k": 1024,
+            "мб": 1024 ** 2, "миб": 1024 ** 2, "mb": 1024 ** 2, "mib": 1024 ** 2, "m": 1024 ** 2,
+            "гб": 1024 ** 3, "гиб": 1024 ** 3, "gb": 1024 ** 3, "gib": 1024 ** 3, "g": 1024 ** 3,
+            "тб": 1024 ** 4, "тиб": 1024 ** 4, "tb": 1024 ** 4, "tib": 1024 ** 4, "t": 1024 ** 4,
+        }[unit]
+        return int(num * mult)
+
+    min_size = None
+    max_size = None
+    min_strict = False
+    max_strict = False
+    try:
+        raw_min = args.get("мин_размер")
+        if raw_min is None:
+            raw_min = args.get("от_размера") if args.get("от_размера") is not None else args.get("больше")
+        if raw_min is not None and raw_min != "":
+            min_size = _parse_size_bytes(raw_min)
+            if args.get("больше") is not None and args.get("мин_размер") is None and args.get("от_размера") is None:
+                min_strict = True
+
+        raw_max = args.get("макс_размер")
+        if raw_max is None:
+            raw_max = args.get("до_размера") if args.get("до_размера") is not None else args.get("меньше")
+        if raw_max is not None and raw_max != "":
+            max_size = _parse_size_bytes(raw_max)
+            if args.get("меньше") is not None and args.get("макс_размер") is None and args.get("до_размера") is None:
+                max_strict = True
+
+        raw_size_arg = args.get("размер")
+        size_as_filter = ""
+        if isinstance(raw_size_arg, str) and raw_size_arg.strip() and not raw_size_arg.strip().isdigit():
+            size_as_filter = raw_size_arg.strip()
+
+        raw_expr = (args.get("фильтр_размера") or args.get("размер_фильтр") or args.get("условие_размера") or size_as_filter or "").strip()
+        if raw_expr:
+            if ".." in raw_expr:
+                left_s, right_s = raw_expr.split("..", 1)
+                if left_s.strip():
+                    min_size = _parse_size_bytes(left_s.strip())
+                    min_strict = False
+                if right_s.strip():
+                    max_size = _parse_size_bytes(right_s.strip())
+                    max_strict = False
+            else:
+                m_op = re.match(r"^(>=|<=|>|<|=|==)?\s*(.+)$", raw_expr)
+                if not m_op:
+                    raise ValueError(f"Некорректное условие размера: {raw_expr!r}")
+                op, num_s = m_op.group(1) or ">=", m_op.group(2).strip()
+                bound = _parse_size_bytes(num_s)
+                if op == ">":
+                    min_size, min_strict = bound, True
+                elif op == ">=":
+                    min_size, min_strict = bound, False
+                elif op == "<":
+                    max_size, max_strict = bound, True
+                elif op == "<=":
+                    max_size, max_strict = bound, False
+                else:
+                    min_size = max_size = bound
+                    min_strict = max_strict = False
+    except ValueError as _sz_err:
+        return f"❌ {_sz_err} (пример: \"100КБ\", \"5MB\", \">100КБ\", \"10КБ..1МБ\")"
+
+    has_size_filter = (min_size is not None) or (max_size is not None)
 
     show_hidden = args.get("скрытые", False)
     only_backups = bool(args.get("бэкапы") or args.get("только_бэкапы") or args.get("bak"))
@@ -1013,7 +1095,8 @@ def list_files(args):
     except (TypeError, ValueError):
         page = 1
     try:
-        page_size = int(args.get("размер", 100) or 100)
+        _raw_ps = args.get("на_странице") if args.get("на_странице") is not None else (None if size_as_filter else args.get("размер"))
+        page_size = int(_raw_ps or 100)
     except (TypeError, ValueError):
         page_size = 100
     if page < 1:
@@ -1031,7 +1114,18 @@ def list_files(args):
         _LIST_FILES_CACHE = {}
 
     _mask_has_bak = "bak" in mask.lower()
-    _cache_key = (os.path.normcase(os.path.abspath(path)), bool(show_hidden), only_backups, _mask_has_bak, mask, recursive)
+    _cache_key = (
+        os.path.normcase(os.path.abspath(path)),
+        bool(show_hidden),
+        only_backups,
+        _mask_has_bak,
+        mask,
+        recursive,
+        min_size,
+        max_size,
+        min_strict,
+        max_strict,
+    )
     _now_mono = time.monotonic()
     _cached = _LIST_FILES_CACHE.get(_cache_key)
     from_cache = False
@@ -1118,6 +1212,23 @@ def list_files(args):
                 dirs_all = [n for n in dirs_all if fnmatch.fnmatch(n, mask)]
                 files_all = [n for n in files_all if fnmatch.fnmatch(n, mask)]
 
+        if has_size_filter:
+            dirs_all = []
+            _filtered_files = []
+            for n in files_all:
+                try:
+                    sz_b = os.path.getsize(os.path.join(path, n))
+                except OSError:
+                    continue
+                if min_size is not None:
+                    if (sz_b <= min_size) if min_strict else (sz_b < min_size):
+                        continue
+                if max_size is not None:
+                    if (sz_b >= max_size) if max_strict else (sz_b > max_size):
+                        continue
+                _filtered_files.append(n)
+            files_all = _filtered_files
+
         dirs_all.sort(key=lambda n: n.lower())
         files_all.sort(key=lambda n: n.lower())
         if len(_LIST_FILES_CACHE) > 64:
@@ -1159,10 +1270,39 @@ def list_files(args):
         sys.stdout.write("\r" + " " * 60 + "\r")
         sys.stdout.flush()
 
+    def _fmt_human_sz(b):
+        if b is None:
+            return ""
+        for unit, div in (("ТБ", 1024 ** 4), ("ГБ", 1024 ** 3), ("МБ", 1024 ** 2), ("КБ", 1024)):
+            if b >= div and b % div == 0:
+                return f"{b // div} {unit}"
+            if b >= div:
+                return f"{b / div:.2f}".rstrip("0").rstrip(".") + f" {unit}"
+        return f"{b} Б"
+
+    _flt_parts = []
+    if mask:
+        _flt_parts.append(f"маска={mask}")
+    if has_size_filter:
+        if raw_expr:
+            _flt_parts.append(f"размер {raw_expr}")
+        else:
+            if min_size is not None:
+                _flt_parts.append(f"размер {'>' if min_strict else '>='} {_fmt_human_sz(min_size)}")
+            if max_size is not None:
+                _flt_parts.append(f"размер {'<' if max_strict else '<='} {_fmt_human_sz(max_size)}")
+    if only_backups:
+        _flt_parts.append("только бэкапы")
+    if show_hidden:
+        _flt_parts.append("вкл. скрытые")
+    _flt_summary = ", ".join(_flt_parts)
+
     _abs = os.path.abspath(path)
     _header = f"📁 {_abs}"
     if os.path.normpath(_abs) != os.path.normpath(path):
         _header += f"  (из «{path}»)"
+    if _flt_summary:
+        _header += f"  [фильтр: {_flt_summary}]"
     out = [_header]
     _to_note = f" [⏱ прервано по таймауту {scan_timeout:g}с — показаны первые найденные]" if timed_out else ""
     _bak_note = ""
@@ -1187,18 +1327,39 @@ def list_files(args):
             out.append(f"  📄 {name:<40} {sz}  {mtime}")
 
     if total == 0:
-        out.append("   (пусто)")
+        if _flt_summary:
+            out.append(f"   (ничего не найдено по фильтру: {_flt_summary})")
+        else:
+            out.append("   (пусто)")
 
     # --- навигация ---
     _win = str(path).replace(chr(92), chr(47))
     _win_json = _win.replace(chr(92), chr(92) * 2)
+    import json as _json
+    _nav_extra = ""
+    if mask:
+        _nav_extra += ', "маска": ' + _json.dumps(mask, ensure_ascii=False)
+    if recursive:
+        _nav_extra += ', "рекурсивно": true'
+    if show_hidden:
+        _nav_extra += ', "скрытые": true'
+    if only_backups:
+        _nav_extra += ', "бэкапы": true'
+    if has_size_filter:
+        if raw_expr:
+            _nav_extra += ', "фильтр_размера": ' + _json.dumps(raw_expr, ensure_ascii=False)
+        else:
+            if min_size is not None:
+                _nav_extra += f', "мин_размер": {min_size}'
+            if max_size is not None:
+                _nav_extra += f', "макс_размер": {max_size}'
     nav = []
     if page > 1:
         nav.append('◀ Назад:  {"список_файлов": {"путь": "' + _win_json
-                   + '", "страница": ' + str(page - 1) + '}}')
+                   + '", "страница": ' + str(page - 1) + _nav_extra + '}}')
     if page < total_pages:
         nav.append('▶ Дальше: {"список_файлов": {"путь": "' + _win_json
-                   + '", "страница": ' + str(page + 1) + '}}')
+                   + '", "страница": ' + str(page + 1) + _nav_extra + '}}')
     if nav:
         out.append("")
         out.extend(nav)

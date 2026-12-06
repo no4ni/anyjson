@@ -12,57 +12,6 @@ def _is_video_path(path):
     return Path(str(path)).suffix.lower() in _VIDEO_EXTS
 
 
-def _probe_video_rgba(path):
-    import json as _json
-    import subprocess as _sp
-    from PIL import Image
-    p = Path(path).expanduser()
-    if not p.is_file():
-        raise FileNotFoundError("Не найден файл: " + str(p))
-    ffprobe_cmd = [
-        "ffprobe", "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=width,height,r_frame_rate,codec_name",
-        "-of", "json", str(p),
-    ]
-    pr = _sp.run(ffprobe_cmd, capture_output=True)
-    if pr.returncode != 0:
-        raise RuntimeError("ffprobe error: " + pr.stderr.decode("utf-8", errors="replace")[-200:])
-    info = _json.loads(pr.stdout.decode("utf-8", errors="replace"))
-    streams = info.get("streams") or []
-    if not streams:
-        raise RuntimeError("В файле нет видеопотока: " + str(p))
-    st = streams.__getitem__(0)
-    w, h = int(st.get("width", 0)), int(st.get("height", 0))
-    codec = str(st.get("codec_name", "")).lower()
-    r_str = str(st.get("r_frame_rate", "25/1"))
-    if "/" in r_str:
-        num, den = r_str.split("/", 1)
-        fps = float(num) / max(1.0, float(den))
-    else:
-        fps = float(r_str or 25.0)
-    if fps <= 0 or fps > 120:
-        fps = 25.0
-    dec_cmd = ["ffmpeg", "-v", "error"]
-    if codec == "vp9" or p.suffix.lower() == ".webm":
-        dec_cmd += ["-c:v", "libvpx-vp9"]
-    elif codec == "vp8":
-        dec_cmd += ["-c:v", "libvpx"]
-    dec_cmd += ["-i", str(p), "-f", "rawvideo", "-pix_fmt", "rgba", "-"]
-    dp = _sp.run(dec_cmd, capture_output=True)
-    if dp.returncode != 0 or not dp.stdout:
-        raise RuntimeError("ffmpeg decode error: " + dp.stderr.decode("utf-8", errors="replace")[-200:])
-    frame_bytes = w * h * 4
-    n_frames = len(dp.stdout) // frame_bytes
-    frames = []
-    for idx in range(n_frames):
-        chunk = dp.stdout[idx * frame_bytes:(idx + 1) * frame_bytes]
-        frames.append(Image.frombytes("RGBA", (w, h), chunk))
-    ap_cmd = ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(p)]
-    ap = _sp.run(ap_cmd, capture_output=True)
-    has_audio = bool(ap.stdout.strip())
-    return frames, fps, has_audio
-
-
 def _load_rgba(path):
     from PIL import Image
     p = Path(path).expanduser()
@@ -797,118 +746,166 @@ def layers(args):
     return prefix + "Склеено: " + info
 
 def _layers_video(args, base_path, over_paths):
+    import json as _json
     import subprocess as _sp
     from _config import MY_DIR
 
-    try:
-        if _is_video_path(base_path):
-            base_frames, base_fps, base_audio = _probe_video_rgba(base_path)
+    def _probe_stream(path):
+        p_obj = Path(path).expanduser()
+        if not p_obj.is_file():
+            raise FileNotFoundError('Не найден файл: ' + str(p_obj))
+        is_vid = _is_video_path(p_obj)
+        cmd = ['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height,r_frame_rate,codec_name,duration', '-show_entries', 'format=duration', '-of', 'json', str(p_obj)]
+        pr = _sp.run(cmd, capture_output=True)
+        if pr.returncode != 0:
+            raise RuntimeError('ffprobe error: ' + pr.stderr.decode('utf-8', errors='replace')[-200:])
+        info = _json.loads(pr.stdout.decode('utf-8', errors='replace'))
+        streams = info.get('streams') or list()
+        if not streams:
+            raise RuntimeError('В файле нет видеопотока: ' + str(p_obj))
+        st = next(iter(streams))
+        w, h = int(st.get('width', 0)), int(st.get('height', 0))
+        codec = str(st.get('codec_name', '')).lower()
+        r_str = str(st.get('r_frame_rate', '25/1'))
+        if '/' in r_str:
+            num, den = r_str.split('/', 1)
+            fps = float(num) / max(1.0, float(den))
         else:
-            base_frames, base_fps, base_audio = [_load_rgba(base_path)], None, False
-    except Exception as e:
-        return "❌ " + str(e)
-
-    over_sources = []
-    fps = base_fps
-    audio_src = str(Path(base_path).expanduser()) if base_audio else None
-    for idx, p in enumerate(over_paths):
+            fps = float(r_str or 25.0)
+        if fps <= 0 or fps > 120:
+            fps = 25.0
+        dur = 0.0
         try:
-            if _is_video_path(p):
-                fr, v_fps, v_aud = _probe_video_rgba(p)
-                if fps is None:
-                    fps = v_fps
-                if v_aud:
-                    audio_src = str(Path(p).expanduser())
-                over_sources.append(fr)
-            else:
-                over_sources.append([_load_rgba(p)])
-        except Exception as e:
-            return "❌ Слой #" + str(idx + 1) + ": " + str(e)
+            dur = float(st.get('duration') or (info.get('format') or dict()).get('duration') or 0.0)
+        except Exception:
+            dur = 0.0
+        ap = _sp.run(['ffprobe', '-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', str(p_obj)], capture_output=True)
+        has_audio = bool(ap.stdout.strip())
+        return {'path': str(p_obj), 'is_vid': is_vid, 'w': w, 'h': h, 'fps': fps, 'dur': dur, 'codec': codec, 'has_audio': has_audio}
 
-    if fps is None or fps <= 0:
-        fps = float(args.get("fps") or 25.0)
+    try:
+        base_info = _probe_stream(base_path)
+        over_infos = list((_probe_stream(p) for p in over_paths))
+    except Exception as e:
+        return '❌ ' + str(e)
+
+    fps = float(args.get('fps') or base_info.__getitem__('fps') or 25.0)
+    size_arg = args.get('размер')
+    if size_arg and isinstance(size_arg, list) and len(size_arg) >= 2:
+        out_w, out_h = int(size_arg.__getitem__(0)), int(size_arg.__getitem__(1))
     else:
-        fps = float(args.get("fps") or fps)
+        out_w, out_h = base_info.__getitem__('w'), base_info.__getitem__('h')
+    out_w += (out_w % 2)
+    out_h += (out_h % 2)
 
-    total_frames = max([len(base_frames)] + [len(s) for s in over_sources])
-    if total_frames <= 0:
-        return "❌ Не удалось прочитать кадры видео."
-
-    save_arg = args.get("сохранить")
-    if save_arg:
-        out_path = Path(save_arg).expanduser().resolve()
-    else:
-        out_path = (Path(MY_DIR) / "layers_out.webm").resolve()
+    by_longest = bool(args.get('по_длинному') or str(args.get('длительность', '')).lower() in ('max', 'длинное', 'longest'))
+    save_arg = args.get('сохранить')
+    out_path = Path(save_arg).expanduser().resolve() if save_arg else (Path(MY_DIR) / 'layers_out.mp4').resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    first_base = base_frames.__getitem__(0)
-    first_overs = [s.__getitem__(0) for s in over_sources]
-    probe_args = dict(args)
-    probe_args["_video_frame_mode"] = True
-    probe_args["_return_pil"] = True
-    probe_args["в_контекст"] = False
-    probe_args["сохранить"] = None
-    probe_args["_base_pil"] = first_base
-    probe_args["_over_pils"] = first_overs
-    sample_out = layers(probe_args)
-    if isinstance(sample_out, str):
-        return sample_out
-    out_w, out_h = sample_out.size
+    ff_cmd = list(('ffmpeg', '-y', '-hide_banner', '-loglevel', 'warning', '-stats'))
+    input_args_0 = list()
+    if base_info.__getitem__('codec') == 'vp9' or base_info.__getitem__('path').lower().endswith('.webm'):
+        input_args_0 += list(('-c:v', 'libvpx-vp9'))
+    if not base_info.__getitem__('is_vid'):
+        input_args_0 += list(('-loop', '1', '-r', str(fps)))
+    elif by_longest:
+        input_args_0 += list(('-stream_loop', '-1'))
+    ff_cmd += input_args_0 + list(('-i', base_info.__getitem__('path')))
 
-    is_webm = out_path.suffix.lower() == ".webm"
+    audio_input_idx = 0 if base_info.__getitem__('has_audio') else None
+    for idx, oi in enumerate(over_infos):
+        inp_a = list()
+        if oi.__getitem__('codec') == 'vp9' or oi.__getitem__('path').lower().endswith('.webm'):
+            inp_a += list(('-c:v', 'libvpx-vp9'))
+        if not oi.__getitem__('is_vid'):
+            inp_a += list(('-loop', '1', '-r', str(fps)))
+        elif by_longest:
+            inp_a += list(('-stream_loop', '-1'))
+        ff_cmd += inp_a + list(('-i', oi.__getitem__('path')))
+        if oi.__getitem__('has_audio'):
+            audio_input_idx = idx + 1
+
+    scales = args.get('масштабы')
+    pos_list = args.get('позиции') or list()
+    op_list = args.get('прозрачность')
+    sh_arg = args.get('тени')
+
+    fc_parts = list()
+    fc_parts.append(f'[0:v]scale={out_w}:{out_h},format=rgba[bg0]')
+    cur_bg = 'bg0'
+
+    for idx, oi in enumerate(over_infos):
+        in_tag = f'{idx + 1}:v'
+        if scales is None:
+            sc = 1.0
+        elif isinstance(scales, list) and idx < len(scales):
+            sc = float(scales.__getitem__(idx))
+        elif not isinstance(scales, list):
+            sc = float(scales)
+        else:
+            sc = 1.0
+        tw = max(2, int(round(oi.__getitem__('w') * sc)))
+        th = max(2, int(round(oi.__getitem__('h') * sc)))
+        if idx < len(pos_list):
+            p_xy = pos_list.__getitem__(idx)
+            cx, cy = float(p_xy.__getitem__(0)), float(p_xy.__getitem__(1))
+        else:
+            cx, cy = out_w * 0.5, out_h * 0.5
+        x0 = int(round(cx - tw * 0.5))
+        y0 = int(round(cy - th * 0.5))
+
+        if op_list is None:
+            op = 1.0
+        elif isinstance(op_list, list) and idx < len(op_list):
+            op = float(op_list.__getitem__(idx))
+        elif not isinstance(op_list, list):
+            op = float(op_list)
+        else:
+            op = 1.0
+
+        has_sh = bool(sh_arg.__getitem__(idx) if isinstance(sh_arg, list) and idx < len(sh_arg) else (sh_arg if not isinstance(sh_arg, list) else False))
+        ov_tag = f'ov_{idx}'
+        if op < 0.999:
+            fc_parts.append(f'[{in_tag}]scale={tw}:{th},format=rgba,colorchannelmixer=aa={op:.3f}[{ov_tag}]')
+        else:
+            fc_parts.append(f'[{in_tag}]scale={tw}:{th},format=rgba[{ov_tag}]')
+
+        if has_sh:
+            fc_parts.append(f'[{ov_tag}]split=2[ov_main_{idx}][ov_shsrc_{idx}]')
+            fc_parts.append(f'[ov_shsrc_{idx}]pad={tw + 32}:{th + 32}:16:16:color=black@0,colorchannelmixer=rr=0:gg=0:bb=0:aa=0.55,boxblur=8:1[sh_{idx}]')
+            bg_sh = f'bg_sh_{idx}'
+            fc_parts.append(f'[{cur_bg}][sh_{idx}]overlay={x0 - 12}:{y0 - 12}:shortest=1[{bg_sh}]')
+            next_bg = f'bg_{idx + 1}'
+            fc_parts.append(f'[{bg_sh}][ov_main_{idx}]overlay={x0}:{y0}:shortest=1[{next_bg}]')
+        else:
+            next_bg = f'bg_{idx + 1}'
+            fc_parts.append(f'[{cur_bg}][{ov_tag}]overlay={x0}:{y0}:shortest=1[{next_bg}]')
+        cur_bg = next_bg
+
+    is_webm = out_path.suffix.lower() == '.webm'
     if is_webm:
-        ff_cmd = [
-            "ffmpeg", "-y",
-            "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{out_w}x{out_h}",
-            "-r", str(fps), "-i", "-",
-        ]
-        if audio_src:
-            ff_cmd += ["-i", audio_src]
-        ff_cmd += [
-            "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
-            "-auto-alt-ref", "0", "-deadline", "realtime", "-cpu-used", "4",
-            "-b:v", "1800k",
-        ]
-        if audio_src:
-            ff_cmd += ["-map", "0:v:0", "-map", "1:a:0", "-c:a", "libopus", "-shortest"]
-        ff_cmd.append(str(out_path))
+        fc_parts.append(f'[{cur_bg}]format=yuva420p[vout]')
     else:
-        ff_cmd = [
-            "ffmpeg", "-y",
-            "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{out_w}x{out_h}",
-            "-r", str(fps), "-i", "-",
-        ]
-        if audio_src:
-            ff_cmd += ["-i", audio_src]
-        ff_cmd += [
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "20",
-        ]
-        if audio_src:
-            ff_cmd += ["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-shortest"]
-        ff_cmd.append(str(out_path))
+        fc_parts.append(f'[{cur_bg}]format=yuv420p[vout]')
 
-    proc = _sp.Popen(ff_cmd, stdin=_sp.PIPE, stderr=_sp.DEVNULL)
-    try:
-        for fi in range(total_frames):
-            if fi == 0:
-                comp = sample_out
-            else:
-                f_args = dict(probe_args)
-                f_args["_base_pil"] = base_frames[fi % len(base_frames)]
-                f_args["_over_pils"] = [s[fi % len(s)] for s in over_sources]
-                comp = layers(f_args)
-                if isinstance(comp, str):
-                    break
-            proc.stdin.write(comp.convert("RGBA").tobytes())
-    finally:
-        if proc.stdin:
-            proc.stdin.close()
-        proc.wait()
+    ff_cmd += list(('-filter_complex', ';'.join(fc_parts), '-map', '[vout]'))
+    if audio_input_idx is not None:
+        ff_cmd += list(('-map', f'{audio_input_idx}:a:0'))
+    if is_webm:
+        ff_cmd += list(('-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-auto-alt-ref', '0', '-deadline', 'realtime', '-cpu-used', '5', '-row-mt', '1', '-b:v', '2200k'))
+        if audio_input_idx is not None:
+            ff_cmd += list(('-c:a', 'libopus'))
+    else:
+        ff_cmd += list(('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20'))
+        if audio_input_idx is not None:
+            ff_cmd += list(('-c:a', 'aac', '-b:a', '192k'))
+    ff_cmd += list(('-shortest', str(out_path)))
 
-    if proc.returncode != 0:
-        return f"❌ Ошибка кодирования видео ffmpeg (код {proc.returncode})"
+    mode_lbl = 'длинному' if by_longest else 'короткому'
+    print(f'🎬 Нативная склейка видео ffmpeg ({out_w}x{out_h}, по {mode_lbl} слою)...', flush=True)
+    res = _sp.run(ff_cmd)
+    if res.returncode != 0:
+        return f'❌ Ошибка ffmpeg при склейке слоёв (код {res.returncode})'
 
-    return (
-        f"Склеено видео: {out_w}x{out_h}, {total_frames} кадр. @ {fps:.2f} fps, "
-        f"слоёв: {len(over_sources) + 1} -> {out_path}"
-    )
+    return f'Склеено видео (нативно ffmpeg): {out_w}x{out_h}, слоёв: {len(over_infos) + 1} -> {out_path}'

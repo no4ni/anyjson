@@ -849,6 +849,7 @@ def download_video(args):
       url       — ссылка на видео (обязательный), алиасы: ссылка, цель
       качество  — число ("720") или "лучшее"/"худшее" (по умолч. 720)
       язык      — код языка субтитров (по умолч. "ru")
+      субтитры  — скачивать ли субтитры (по умолч. true); для отключения также: "без_субтитров": true
       путь      — папка для сохранения, алиасы: папка, куда
       смотреть_после_скачивания — true: сразу открыть кадр (по умолч. false)
 
@@ -903,22 +904,28 @@ def download_video(args):
         fmt = f"bestvideo[height<={height}]+bestaudio/best[height<={height}]"
 
     lang = args.get("язык", "ru") or "ru"
+    no_subs = bool(args.get("без_субтитров") or args.get("без_сабов") or args.get("no_subs"))
+    if args.get("субтитры") is False or args.get("сабы") is False:
+        no_subs = True
+    want_subs = not no_subs
+
     out_dir = Path(args.get("путь") or args.get("папка") or args.get("куда") or r"D:\Загрузки")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     ydl_opts = {
         "format": fmt,
         "merge_output_format": "mkv",
-        "writesubtitles": True,
-        "writeautomaticsub": True,
-        "subtitleslangs": [lang],
-        "subtitlesformat": "srt",
-        "convertsubtitles": "srt",
+        "writesubtitles": want_subs,
+        "writeautomaticsub": want_subs,
         "embedsubtitles": False,
         "outtmpl": str(out_dir / "%(title)s.%(ext)s"),
         "no_warnings": True,
-       "compat_opts": ["allow-unsafe-ext"],
+        "compat_opts": ["allow-unsafe-ext"],
     }
+    if want_subs:
+        ydl_opts["subtitleslangs"] = [lang]
+        ydl_opts["subtitlesformat"] = "srt"
+        ydl_opts["convertsubtitles"] = "srt"
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -967,13 +974,14 @@ def download_video(args):
     # Показываем только те .srt/.vtt, чей stem совпадает с видео.
     # Раньше брался самый свежий .srt в папке — в D:\Загрузки всегда
     # что-то лежит, и команда выдавала чужой файл.
-    _mine = []
-    if _video_stem:
-        for _s in subs:
-            if _s.stem == _video_stem or _s.stem.startswith(_video_stem + "."):
-                _mine.append(_s)
-    if _mine:
-        msg += f"📄 {_mine[0].name}\n"
+    if want_subs:
+        _mine = []
+        if _video_stem:
+            for _s in subs:
+                if _s.stem == _video_stem or _s.stem.startswith(_video_stem + "."):
+                    _mine.append(_s)
+        if _mine:
+            msg += f"📄 {_mine[0].name}\n"
 
     # автосмотр первого кадра, если попросили
     if args.get("смотреть_после_скачивания") and media:
